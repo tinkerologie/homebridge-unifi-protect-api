@@ -27,28 +27,19 @@ All contributions from humans and from AI agents must obey this workflow:
   - Enhancement Request (`02-enhancement-request.yml`)
 - Blank or unstructured issues are disabled. The maintainers close pull requests that do not have a related issue.
 
-### 2. CodeRabbit AI Plan Generation
-- After you create the issue, CodeRabbit AI makes an implementation plan. The `bug` or `enhancement` label starts CodeRabbit automatically. You can also add the comment `@coderabbitai plan` to the issue.
-- CodeRabbit examines the codebase and adds a full Coding Plan. The plan contains:
-  - Codebase research and the components that the change affects
-  - Architectural design decisions
-  - Tasks, divided into phases
-  - Machine-readable agent prompts and acceptance criteria that you can verify
-- Examine, improve, and approve the plan before you write code. Do not start the implementation without an approved plan.
-
-### 3. Create a Dedicated Branch
+### 2. Create a Dedicated Branch
 - Create a feature or bugfix branch from `main`:
   - Features: `git checkout -b feat/<issue-number>-<short-description>`
   - Fixes: `git checkout -b fix/<issue-number>-<short-description>`
   - Documentation: `git checkout -b docs/<issue-number>-<short-description>`
 - Do not commit directly to the default branch (`main`).
 
-### 4. Implementation and Local Validation
+### 3. Implementation and Local Validation
 - Implement the changes. Obey the project conventions and the approved plan.
 - In `CHANGELOG.md`, under `## [Unreleased]`, write what changed and why.
 - Run all the necessary local validation checks: tests with coverage, linters, type checkers, and formatters. Make sure that all checks pass with zero errors and zero warnings.
 
-### 5. Follow the Pull Request Template
+### 4. Follow the Pull Request Template
 - Use `.github/PULL_REQUEST_TEMPLATE.md` to open a pull request.
 - Complete all sections in the template:
   - Summary of changes
@@ -56,18 +47,17 @@ All contributions from humans and from AI agents must obey this workflow:
   - Verification steps and pasted terminal output
   - Mandatory Pre-Submission Governance checklist (check every box)
 
-### 6. Open PR as DRAFT First
+### 5. Open PR as DRAFT First
 - Open all pull requests in Draft mode. Use `gh pr create --draft`, or select "Create draft pull request" in GitHub.
 - In a draft PR, the CI workflows run, but GitHub does not send notifications to reviewers. This does not use review capacity that is not necessary.
 - Make sure that all CI checks pass in draft mode. Make sure that all the changes operate correctly.
 
-### 7. Mark Ready for Review
+### 6. Mark Ready for Review
 - Change the pull request to "Ready for Review" only after all local checks and draft CI checks pass.
 - A pull request that is ready for review must not have failed checks, an incomplete template, or changes that you did not verify. If it has one of these problems, the maintainers change it back to draft or close it.
 
-### 8. Automated Quality Gates and Merge Criteria
+### 7. Automated Quality Gates and Merge Criteria
 A pull request must pass all automated quality gates before the merge:
-- CodeRabbit AI Review: Resolve or address all review comments and suggestions.
 - GitHub Copilot Code Review: Must pass with no blocking feedback.
 - Codecov Coverage Reports: Must pass with zero errors, zero warnings, and no coverage decrease below the repository target.
 - Branch Ruleset Checks: All necessary status checks in the default branch ruleset must pass.
@@ -142,8 +132,7 @@ These rules apply to all contributors, including AI coding agents. The full rule
 
 1. **Issue first.** Before you open a pull request, use the bug or enhancement template to open an issue.
    Keep the title prefix `[Bug]:` or `[Enhancement]:`, then a space and the title.
-   If automation can find the type, it adds the `bug` or `enhancement` label. CodeRabbit
-   then adds a Coding Plan to the issue. Implement the change from that plan. The labeler does not
+   If automation can find the type, it adds the `bug` or `enhancement` label. The labeler does not
    process issues with the labels `question`, `duplicate`, `invalid`, `wontfix`, or `no-type`. It does not
    add a type label again after a maintainer removes it.
 2. **Link the issue.** In the **Related Issues** section of the PR, write `Closes #<number>` (or `Fixes`
