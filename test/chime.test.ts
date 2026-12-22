@@ -641,4 +641,19 @@ describe('chimeAccessory', () => {
     expect(accessory.getServiceById(S.Lightbulb, 'chime-volume')).toBeDefined()
     expect(accessory.getService(S.AccessoryInformation)?.valueOf_(C.SerialNumber)).toBeUndefined()
   })
+
+  it('leaves a degraded payload without ringSettings untouched during Write Grace', async () => {
+    let now = 1_000
+    const { accessory, sync } = setup(dingDong, {
+      now: () => now,
+    })
+    const bulb = accessory.getServiceById(S.Lightbulb, 'chime-volume')!
+
+    expect(await hapSet(bulb.getCharacteristic(C.Brightness), 75)).toBe(0)
+
+    now = 3_000
+    sync({ id: dingDong.id, name: 'Ding Dong' })
+    expect(bulb.valueOf_(C.Brightness)).toBe(0)
+    expect(bulb.valueOf_(C.On)).toBe(false)
+  })
 })

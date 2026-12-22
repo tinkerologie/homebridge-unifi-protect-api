@@ -621,6 +621,20 @@ describe('protectEvents', () => {
     events.stop()
     expect(dropped).toEqual(['events'])
   })
+
+  it('does not dial remaining channels when stop() is called while start() is connecting', () => {
+    let events!: ProtectEvents
+    const factory = vi.fn((url: string, opts?: unknown) => {
+      const socket = new FakeSocket(url, opts)
+      events.stop()
+      return socket as never
+    })
+    events = makeEvents({ socketFactory: factory })
+
+    events.start()
+
+    expect(factory).toHaveBeenCalledTimes(1)
+  })
 })
 
 /**

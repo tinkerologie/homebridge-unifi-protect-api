@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events'
 import { readFileSync } from 'node:fs'
 import { inspect } from 'node:util'
 import { describe, expect, it, vi } from 'vitest'
-import { FfmpegProcess, hevcEncoderCandidates, probeFfmpeg, redactStreamUrls, splitOnLastToken } from '../src/protect/ffmpeg.js'
+import { FfmpegProcess, hevcEncoderCandidates, probeFfmpeg, redactStreamUrls, runFfmpeg, splitOnLastToken } from '../src/protect/ffmpeg.js'
 
 const fixture = (n: string) => JSON.parse(readFileSync(`test/fixtures/ffmpeg/${n}.json`, 'utf8'))
 
@@ -952,5 +952,30 @@ describe('ffmpegProcess', () => {
     }).start()
     cleanProc.emit('close', 0)
     expect(cleanSeen).toEqual([undefined])
+  })
+
+  it('returns false from writeStdin when stdin.write throws and ignores endStdin before start', () => {
+    const { proc, spawn } = fakeSpawn()
+    proc.stdin.write.mockImplementation(() => {
+      throw new Error('EPIPE')
+    })
+    const ffmpeg = new FfmpegProcess({
+      path: '/usr/bin/ffmpeg',
+      args: [],
+      log,
+      spawn,
+      keepStdinOpen: true,
+    })
+
+    expect(() => ffmpeg.endStdin()).not.toThrow()
+    ffmpeg.start()
+    expect(ffmpeg.writeStdin(Buffer.from('OggS'))).toBe(false)
+  })
+})
+
+describe('runFfmpeg', () => {
+  it('executes a binary and returns its stdout', async () => {
+    const output = await runFfmpeg(process.execPath, ['-e', 'process.stdout.write("ffmpeg-ok")'])
+    expect(output).toBe('ffmpeg-ok')
   })
 })

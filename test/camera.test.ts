@@ -613,4 +613,23 @@ describe('native CameraOperatingModeIndicator sync', () => {
     await cameraAccessory.setStatusLed(true)
     expect(patchCamera).not.toHaveBeenCalled()
   })
+
+  it('detaches the status LED set handler and removes the switch when hasLedStatus becomes false', () => {
+    const garage = byName('Garage') // hasLedStatus: true
+    const { accessory, sync } = setup(garage)
+    const ledService = accessory.getServiceById(S.Switch, 'led')!
+    const ledChar = ledService.getCharacteristic(C.On)
+    expect(ledChar.setHandler).toBeDefined()
+
+    sync({
+      ...garage,
+      featureFlags: {
+        ...(garage.featureFlags as Record<string, unknown>),
+        hasLedStatus: false,
+      },
+    })
+
+    expect(ledChar.setHandler).toBeUndefined()
+    expect(accessory.getServiceById(S.Switch, 'led')).toBeUndefined()
+  })
 })

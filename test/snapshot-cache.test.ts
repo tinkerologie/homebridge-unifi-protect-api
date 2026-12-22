@@ -2,6 +2,7 @@ import type { ChildProcess } from 'node:child_process'
 import { Buffer } from 'node:buffer'
 import { EventEmitter } from 'node:events'
 import { describe, expect, it, vi } from 'vitest'
+import { raceWithAbort } from '../src/protect/abort.js'
 import { SnapshotCache } from '../src/protect/snapshot-cache.js'
 
 const JPEG_A = Buffer.from([0xFF, 0xD8, 0xFF, 0xE0, 0x01])
@@ -612,5 +613,46 @@ describe('snapshotCache', () => {
     finally {
       vi.useRealTimers()
     }
+  })
+
+  it('ignores duplicate close settlement after a keyframe spawn error', async () => {
+    const getSnapshot = vi.fn(async () => JPEG_A)
+    const cache = new SnapshotCache({
+      client: { getSnapshot },
+      log: makeLog(),
+      ffmpegPath: '/usr/bin/ffmpeg',
+      spawn: () => {
+        const child = makeFakeChild()
+        queueMicrotask(() => {
+          child.emit('error', new Error('ENOENT'))
+          child.emit('close', null)
+        })
+        return child as unknown as ChildProcess
+      },
+    })
+
+    const result = await cache.getSnapshot({
+      deviceId: 'cam-dup',
+      label: 'Driveway',
+      width: 640,
+      height: 360,
+      keyframe: {
+        movie: KEYFRAME_MP4,
+        width: 1280,
+        height: 720,
+        age: 10,
+      },
+    })
+    expect(result).toBe(JPEG_A)
+    expect(getSnapshot).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('raceWithAbort', () => {
+  it('rejects immediately when given an already-aborted signal', async () => {
+    const ac = new AbortController()
+    ac.abort(new Error('already cancelled'))
+
+    await expect(raceWithAbort(new Promise(() => {}), ac.signal, 'fallback')).rejects.toThrow('already cancelled')
   })
 })

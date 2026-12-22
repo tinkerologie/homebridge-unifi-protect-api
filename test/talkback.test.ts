@@ -660,4 +660,57 @@ describe('modernTalkbackSink', () => {
     await new Promise(r => setImmediate(r))
     syncExitSink[Symbol.dispose]()
   })
+
+  it('rejects RTP packets with the padding bit set and no trailing bytes, ignores post-dispose session errors, and stops emitting if ffmpeg exits while draining buffered packets', async () => {
+    // RTP v2 header with padding bit set (0xA0) and zero payload/padding bytes (end === offset).
+    const emptyPadded = Buffer.alloc(12)
+    emptyPadded[0] = 0xA0
+    emptyPadded[1] = 110
+    expect(parseRtpOpusPacket(emptyPadded)).toBeUndefined()
+
+    // Session creation rejects AFTER dispose: no warning is logged.
+    let rejectSession!: (error: Error) => void
+    const disposedHarness = makeHarness({
+      createTalkbackSession: () => new Promise<TalkbackSession>((_resolve, reject) => {
+        rejectSession = reject
+      }),
+    })
+    disposedHarness.sink.write(makeRtpOpus({ seq: 1, timestamp: 0 }))
+    disposedHarness.sink[Symbol.dispose]()
+    rejectSession(new Error('late network error'))
+    await new Promise(r => setImmediate(r))
+    expect(disposedHarness.log.warn).not.toHaveBeenCalled()
+    expect(disposedHarness.log.info).not.toHaveBeenCalled()
+
+    // If ffmpeg exits synchronously on header write while draining buffered packets,
+    // emitOggPacket returns early without writing any further pages.
+    let childRef!: FakeChild
+    const log = {
+      info: vi.fn(),
+      warn: vi.fn(),
+      debug: vi.fn(),
+    }
+    const drainingExitSink = new ModernTalkbackSink({
+      deviceId: 'cam1',
+      label: 'Doorbell',
+      ffmpegPath: '/usr/bin/ffmpeg',
+      hasOpus: true,
+      createTalkbackSession: async () => DEFAULT_SESSION,
+      log,
+      spawn: () => {
+        childRef = makeFakeChild()
+        childRef.stdin.write = (buf: Buffer) => {
+          childRef.stdin.written.push(buf)
+          if (childRef.stdin.written.length === 2)
+            childRef.emit('close', 1)
+          return true
+        }
+        return childRef as unknown as ChildProcess
+      },
+    })
+    drainingExitSink.write(makeRtpOpus({ seq: 1, timestamp: 0 }))
+    await vi.waitFor(() => expect(childRef).toBeDefined())
+    expect(childRef.stdin.written).toHaveLength(2)
+    drainingExitSink[Symbol.dispose]()
+  })
 })

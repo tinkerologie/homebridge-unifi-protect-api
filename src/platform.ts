@@ -81,7 +81,7 @@ function worstSourceState(consoleState: CameraSourceState, cameraState: CameraSo
  * `...PartialWithReferenceSchema` requires only `id` and `modelKey` and marks
  * every other field optional — matching real live deltas such as LED toggles.
  */
-const deviceSchemas = new Map<string, z.ZodType>([
+const deviceSchemas = new Map<string, z.ZodType<{ id: string }>>([
   ['camera', cameraPartialWithReferenceSchema],
   ['light', lightPartialWithReferenceSchema],
   ['sensor', sensorPartialWithReferenceSchema],
@@ -99,10 +99,11 @@ const CONFIG_RELOAD_DEBOUNCE_MS = 250
  * Watches `config.json`'s parent directory so atomic save-and-rename edits by
  * Homebridge or `storeConsoleCert` keep firing without losing the inode.
  */
-function watchConfigFile(
+export function watchConfigFile(
   configPath: string,
   onChange: () => void,
   log: Logging,
+  watchFn: typeof watch = watch,
 ): ConfigWatcherHandle | undefined {
   let target = configPath
   try {
@@ -115,7 +116,7 @@ function watchConfigFile(
   const file = basename(target)
   let watcher: FSWatcher
   try {
-    watcher = watch(dir, { persistent: false }, (_eventType, filename) => {
+    watcher = watchFn(dir, { persistent: false }, (_eventType, filename) => {
       if (!filename || filename === file)
         onChange()
     })
@@ -780,9 +781,7 @@ export class UniFiProtectPlatform implements DynamicPlatformPlugin {
       return
     }
 
-    const update = parsed.data as Partial<DiscoveredDevice>
-    if (typeof update.id !== 'string')
-      return
+    const update = parsed.data as Partial<DiscoveredDevice> & { id: string }
 
     const accessory = this.accessories.get(this.api.hap.uuid.generate(update.id))
     if (!accessory)

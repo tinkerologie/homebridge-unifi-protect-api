@@ -21,7 +21,7 @@ import type { StreamUrls } from '../protect/stream.js'
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { abortError, raceWithAbort } from '../protect/abort.js'
+import { raceWithAbort } from '../protect/abort.js'
 import { errorMessage } from '../protect/errors.js'
 import { FfmpegProcess, redactStreamUrls } from '../protect/ffmpeg.js'
 import { SnapshotCache } from '../protect/snapshot-cache.js'
@@ -713,12 +713,10 @@ export class ModernCameraHost {
     // HAP-NodeJS 2.4 publishes the Speaker service strictly when `talkbackStarted`
     // exists on the delegate. Attach it ONLY when the camera has a speaker AND
     // talkback is enabled in plugin settings.
-    if (applied.talkbackEnabled) {
+    const createTalkbackSession = this.options.client.createTalkbackSession
+    if (applied.talkbackEnabled && createTalkbackSession) {
       delegate.talkbackStarted = (talker: Talker): TalkbackSink | undefined => {
         if (this.shuttingDown || entry.disposed)
-          return undefined
-        const createTalkbackSession = this.options.client.createTalkbackSession
-        if (!createTalkbackSession)
           return undefined
         const sink = new ModernTalkbackSink({
           deviceId: entry.deviceId,
@@ -1022,9 +1020,6 @@ export class ModernCameraHost {
   }
 
   private detectInputCodec(deviceId: string, url: string, signal: AbortSignal): Promise<InputVideoCodec> {
-    if (signal.aborted)
-      return Promise.reject(abortError(signal, 'Codec detection aborted.'))
-
     const cached = this.codecCache.get(deviceId)
     if (cached !== undefined)
       return Promise.resolve(cached)

@@ -8,7 +8,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { safeText, UniFiProtectPlatform } from '../src/platform.js'
+import { ModernCameraHost } from '../src/accessories/modern-camera.js'
+import { safeText, UniFiProtectPlatform, watchConfigFile } from '../src/platform.js'
 import { fingerprintOf } from '../src/protect/cert.js'
 import { ProtectAuthError, ProtectUnavailableError } from '../src/protect/errors.js'
 import { StreamUrls } from '../src/protect/stream.js'
@@ -1860,6 +1861,167 @@ describe('live config.json reload', () => {
     expect(realWatchCtx.platform.reloadConfig()).toBe(false)
     writeFileSync(configPath, JSON.stringify({ platforms: [] }))
     expect(realWatchCtx.platform.reloadConfig()).toBe(false)
+    writeFileSync(configPath, JSON.stringify({ platforms: 'not-an-array' }))
+    expect(realWatchCtx.platform.reloadConfig()).toBe(false)
     realWatchCtx.api.emit('shutdown')
+    // After shutdown (stopped) or on an invalid-config platform, reloadConfig returns false.
+    expect(realWatchCtx.platform.reloadConfig()).toBe(false)
+
+    const invalidCtx = makePlatform({
+      config: { platform: 'UniFiProtect' },
+    })
+    expect(invalidCtx.platform.reloadConfig()).toBe(false)
+  })
+
+  it('watchConfigFile filters filenames, reports watcher errors, and handles startup/shutdown error paths', async () => {
+    // 1. watchConfigFile filters filenames and logs watcher errors cleanly.
+    const fakeWatcher = Object.assign(new EventEmitter(), {
+      close: vi.fn(),
+      unref: vi.fn(),
+    })
+    let watchCb!: (eventType: string, filename: string | null) => void
+    const onChange = vi.fn()
+    const handle = watchConfigFile(
+      configPath,
+      onChange,
+      log as never,
+      ((_dir: unknown, _opts: unknown, cb: (eventType: string, filename: string | null) => void) => {
+        watchCb = cb
+        return fakeWatcher
+      }) as never,
+    )
+    expect(handle).toBeDefined()
+    watchCb('change', 'other.json')
+    expect(onChange).not.toHaveBeenCalled()
+    watchCb('change', 'config.json')
+    watchCb('rename', null)
+    expect(onChange).toHaveBeenCalledTimes(2)
+    fakeWatcher.emit('error', new Error('EMFILE'))
+    expect(log.debug.mock.calls.flat().join(' ')).toContain('EMFILE')
+    handle!.close()
+    expect(fakeWatcher.close).toHaveBeenCalledOnce()
+
+    // 2. startConfigWatcher catches throwing deps.watchConfig cleanly.
+    const throwWatchCtx = makePlatform({
+      config: { ...validConfig, consoleCert: CERT_A },
+      apiOverrides: {
+        user: {
+          configPath: () => configPath,
+        },
+      },
+      watchConfig: () => {
+        throw new Error('watcher init boom')
+      },
+    })
+    expect(log.debug.mock.calls.flat().join(' ')).toContain('watcher init boom')
+    throwWatchCtx.api.emit('shutdown')
+
+    // 3. Post-shutdown watch callbacks are ignored; shutdown catches watcher.close() and cameras.stopAll() errors.
+    let triggerAfterStop!: () => void
+    const stopErrCtx = makePlatform({
+      config: { ...validConfig, consoleCert: CERT_A },
+      devices: cameras,
+      presented: CERT_A,
+      apiOverrides: {
+        user: {
+          configPath: () => configPath,
+        },
+      },
+      watchConfig: (_p, cb) => {
+        triggerAfterStop = cb
+        return {
+          close: () => {
+            throw new Error('watcher close boom')
+          },
+        }
+      },
+    })
+    await stopErrCtx.platform.discover()
+    const stopAllSpy = vi.spyOn(ModernCameraHost.prototype, 'stopAll').mockImplementationOnce(() => {
+      throw new Error('stopAll boom')
+    })
+    try {
+      stopErrCtx.api.emit('shutdown')
+    }
+    finally {
+      stopAllSpy.mockRestore()
+    }
+    expect(log.debug.mock.calls.flat().join(' ')).toContain('watcher close boom')
+    expect(log.warn.mock.calls.flat().join(' ')).toContain('stopAll boom')
+    expect(() => triggerAfterStop()).not.toThrow()
+  })
+
+  it('survives controller attach/dispose errors, ignores unknown device updates, and skips sensor clears for removed accessories', async () => {
+    const cam1 = camera('Doorbell')
+    const cam2 = camera('Garage')
+    let now = 1_000
+    let deviceList = [cam1, cam2]
+    const ctx = makePlatform({
+      config: { ...validConfig, consoleCert: CERT_A },
+      devices: deviceList,
+      presented: CERT_A,
+      confirmRemovalAfterMs: 1_000,
+      now: () => now,
+    })
+    ctx.client.getCameras.mockImplementation(async () => deviceList)
+
+    // 1. configureController throwing during attachStreaming logs a warning without crashing discovery.
+    const origConfigure = FakePlatformAccessory.prototype.configureController
+    FakePlatformAccessory.prototype.configureController = function (controller) {
+      if (this.UUID === `uuid-${cam2.id}`)
+        throw new Error('configure boom')
+      return origConfigure.call(this, controller)
+    }
+    try {
+      await ctx.platform.discover()
+    }
+    finally {
+      FakePlatformAccessory.prototype.configureController = origConfigure
+    }
+    expect(log.warn.mock.calls.flat().join(' ')).toContain('configure boom')
+
+    // 2. Valid deviceUpdate frame for an unknown camera ID is ignored safely.
+    ctx.bus.emit('deviceUpdate', {
+      type: 'update',
+      item: {
+        id: 'unknown-camera-id',
+        modelKey: 'camera',
+        name: 'Ghost',
+      },
+    })
+    expect(ctx.platform.accessories.has('uuid-unknown-camera-id')).toBe(false)
+
+    // 3. Start motion on cam1, remove cam1 (with cameras.dispose throwing to exercise its catch path),
+    // then emit resyncRequired so eventPipeline.clearAll() dispatches a change for the removed accessory.
+    ctx.bus.emit('protectEvent', {
+      type: 'add',
+      item: {
+        id: 'evt-motion-removed',
+        modelKey: 'event',
+        type: 'motion',
+        start: 1000,
+        end: null,
+        device: cam1.id,
+      },
+    })
+
+    deviceList = [cam2]
+    await ctx.platform.discover()
+    now = 3_000
+    const disposeSpy = vi.spyOn(ModernCameraHost.prototype, 'dispose').mockImplementationOnce(() => {
+      throw new Error('dispose boom')
+    })
+    try {
+      await ctx.platform.discover()
+    }
+    finally {
+      disposeSpy.mockRestore()
+    }
+    expect(log.warn.mock.calls.flat().join(' ')).toContain('dispose boom')
+    expect(ctx.platform.accessories.has(`uuid-${cam1.id}`)).toBe(false)
+
+    // resyncRequired clears active events -> applyChanges skips the removed cam1 accessory safely.
+    expect(() => ctx.bus.emit('resyncRequired')).not.toThrow()
+    ctx.api.emit('shutdown')
   })
 })

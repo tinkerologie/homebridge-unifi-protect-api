@@ -1925,4 +1925,311 @@ describe('modernCameraHost with real HAP-NodeJS 2.4.0 CameraController', () => {
     expect(formatted).not.toContain('AA:BB:CC:DD:EE:FF:00:11')
     expect(formatted).toContain('a=fingerprint:sha-256 <redacted>')
   })
+
+  it('uses the default exec probe when no exec override is injected', async () => {
+    await expect(
+      probeStreamVideoCodec(process.execPath, 'rtsps://127.0.0.1:1/test?token=SECRET', new AbortController().signal),
+    ).rejects.toThrow(/Could not detect input video codec/)
+  })
+
+  it('handles missing talkback client support, missing onCameraProblem API, missing optional characteristics, and ignored operating-mode writes', () => {
+    let capturedDelegate!: MultiTierStreamingDelegate
+    const apiWithoutProblems = {
+      hap: {
+        ...hap,
+        onCameraProblem: undefined,
+        CameraController: class SpyCamera extends hap.CameraController {
+          constructor(options: ConstructorParameters<typeof hap.CameraController>[0]) {
+            super(options)
+            if ('cameraCapabilities' in options && options.cameraCapabilities)
+              capturedDelegate = options.cameraCapabilities.streaming.delegate
+          }
+        },
+      },
+      updatePlatformAccessories: vi.fn(),
+    } as unknown as API
+
+    const accessory = new RealHapAccessory('Front', hap.uuid.generate('edge-no-problem'))
+    const motion = accessory.addService(hap.Service.MotionSensor, 'Front Motion', 'motion')
+    // Simulate a legacy cached MotionSensor whose optionalCharacteristics lacks MotionEnabled.
+    motion.optionalCharacteristics = motion.optionalCharacteristics.filter(
+      c => c.UUID !== hap.Characteristic.MotionEnabled.UUID,
+    )
+    expect(motion.optionalCharacteristics.some(c => c.UUID === hap.Characteristic.MotionEnabled.UUID)).toBe(false)
+
+    const host = new ModernCameraHost({
+      api: apiWithoutProblems,
+      log: makeLog(),
+      client: {
+        getSnapshot: vi.fn(async () => JPEG),
+      },
+      urls: {
+        get: vi.fn(async () => 'rtsps://10.0.0.1:7441/s'),
+        evict: vi.fn(),
+      },
+      caps: CAPS_VAAPI,
+    })
+
+    const capturedController = host.attachCamera({
+      accessory: accessory as unknown as PlatformAccessory,
+      deviceId: 'front1',
+      label: 'Front',
+      isDoorbell: false,
+      hasSpeaker: true,
+      settings: () => ({
+        quality: 'auto',
+        audio: false,
+        recording: 'on-demand',
+        talkback: true,
+      }),
+    })
+
+    // ensureOptionalCharacteristic added MotionEnabled before HAP configured the controller.
+    expect(motion.optionalCharacteristics.some(c => c.UUID === hap.Characteristic.MotionEnabled.UUID)).toBe(true)
+
+    // Without client.createTalkbackSession, talkbackStarted is omitted so HAP does not publish a broken Speaker service.
+    expect(capturedDelegate.talkbackStarted).toBeUndefined()
+
+    // operating-mode-change with no onStatusLedChange handler is a safe no-op.
+    expect(() => capturedController.emit('operating-mode-change', {
+      field: 'operatingModeIndicator',
+      value: false,
+      reason: 'write',
+    })).not.toThrow()
+
+    // operating-mode-change after dispose is ignored.
+    host.dispose(accessory.UUID)
+    expect(() => capturedController.emit('operating-mode-change', {
+      field: 'operatingModeIndicator',
+      value: true,
+      reason: 'write',
+    })).not.toThrow()
+
+    host.stopAll()
+  })
+
+  it('catches and logs teardown errors from talkback sinks, active processes, problem subscriptions, and orphaned processes', async () => {
+    const children: FakeChild[] = []
+    let capturedDelegate!: MultiTierStreamingDelegate
+    let throwProblemDispose = false
+    const api = {
+      hap: {
+        ...hap,
+        onCameraProblem: vi.fn(() => ({
+          [Symbol.dispose]: () => {
+            if (throwProblemDispose)
+              throw new Error('problem unsubscribe failed')
+          },
+        })),
+        CameraController: class SpyCamera extends hap.CameraController {
+          constructor(options: ConstructorParameters<typeof hap.CameraController>[0]) {
+            super(options)
+            if ('cameraCapabilities' in options && options.cameraCapabilities)
+              capturedDelegate = options.cameraCapabilities.streaming.delegate
+          }
+        },
+      },
+      updatePlatformAccessories: vi.fn(),
+    } as unknown as API
+
+    const log = makeLog()
+    const host = new ModernCameraHost({
+      api,
+      log,
+      client: {
+        getSnapshot: vi.fn(async () => JPEG),
+        createTalkbackSession: vi.fn(async () => ({
+          url: 'rtp://10.0.0.1:7004',
+          codec: 'opus',
+          samplingRate: 24000,
+          bitsPerSample: 16,
+        })),
+      },
+      urls: {
+        get: vi.fn(async () => 'rtsps://10.0.0.1:7441/s'),
+        evict: vi.fn(),
+      },
+      caps: CAPS_VAAPI,
+      probeVideoCodec: vi.fn(async () => 'hevc' as const),
+      spawn: () => {
+        const child = makeFakeChild()
+        children.push(child)
+        return child as unknown as ChildProcess
+      },
+    })
+
+    // Camera 1: talkback kill throws + active tier stream kill throws during dispose.
+    const acc1 = new RealHapAccessory('Cam1', hap.uuid.generate('teardown-cam1'))
+    acc1.addService(hap.Service.MotionSensor, 'Cam1 Motion', 'motion')
+    host.attachCamera({
+      accessory: acc1 as unknown as PlatformAccessory,
+      deviceId: 'c1',
+      label: 'Cam1',
+      isDoorbell: false,
+      hasSpeaker: true,
+      settings: () => ({
+        quality: 'auto',
+        audio: false,
+        recording: 'on-demand',
+        talkback: true,
+      }),
+    })
+
+    // Start a talkback session and send one valid RTP Opus packet so ffmpeg spawns.
+    const rtpOpus = Buffer.concat([
+      Buffer.from([
+        0x80,
+        110,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+      ]),
+      Buffer.from([0x78, 0x01]),
+    ])
+    const sink = capturedDelegate.talkbackStarted?.({
+      use: (s: unknown) => s,
+    } as unknown as Talker)
+    sink?.write(rtpOpus)
+    await vi.waitFor(() => expect(children).toHaveLength(1))
+    const talkbackChild = children[0]!
+    talkbackChild.kill = vi.fn(() => {
+      throw new Error('talkback kill boom')
+    })
+
+    // Start a tier stream whose kill throws on dispose.
+    await capturedDelegate.tierDemandStarted(makeTierStream({
+      sensorUUID: hap.uuid.generate('c1:main').toLowerCase(),
+    }), new AbortController().signal)
+    const streamChild = children[1]!
+    streamChild.kill = vi.fn(() => {
+      throw new Error('stream kill boom')
+    })
+
+    host.dispose(acc1.UUID)
+    const warnings1 = log.warn.mock.calls.flat().join(' ')
+    expect(warnings1).toContain('talkback kill boom')
+    expect(warnings1).toContain('stream kill boom')
+
+    // Let cam1 finish disposing on stopAll later.
+    streamChild.kill = vi.fn(() => true)
+
+    // Camera 2: orphaned process whose kill throws during stopAll(), plus a throwing problemSubscription.
+    const acc2 = new RealHapAccessory('Cam2', hap.uuid.generate('teardown-cam2'))
+    acc2.addService(hap.Service.MotionSensor, 'Cam2 Motion', 'motion')
+    let audio = false
+    const attach2 = () => ({
+      accessory: acc2 as unknown as PlatformAccessory,
+      deviceId: 'c2',
+      label: 'Cam2',
+      isDoorbell: false,
+      settings: () => ({ quality: 'auto' as const, audio, recording: 'on-demand' as const }),
+    })
+    host.syncCamera(attach2())
+    await capturedDelegate.tierDemandStarted(makeTierStream({
+      sensorUUID: hap.uuid.generate('c2:main').toLowerCase(),
+    }), new AbortController().signal)
+    const orphanChild = children[2]!
+    orphanChild.kill = vi.fn(() => false)
+    audio = true
+    host.syncCamera(attach2())
+
+    orphanChild.kill = vi.fn(() => {
+      throw new Error('orphan kill boom')
+    })
+    throwProblemDispose = true
+
+    host.stopAll()
+    const warnings2 = log.warn.mock.calls.flat().join(' ')
+    expect(warnings2).toContain('problem unsubscribe failed')
+    expect(warnings2).toContain('orphan kill boom')
+  })
+
+  it('aborts tier demand cleanly if the camera is disposed while awaiting URL lookup or codec probing', async () => {
+    let capturedDelegate!: MultiTierStreamingDelegate
+    const api = {
+      hap: {
+        ...hap,
+        CameraController: class SpyCamera extends hap.CameraController {
+          constructor(options: ConstructorParameters<typeof hap.CameraController>[0]) {
+            super(options)
+            if ('cameraCapabilities' in options && options.cameraCapabilities)
+              capturedDelegate = options.cameraCapabilities.streaming.delegate
+          }
+        },
+      },
+    } as unknown as API
+
+    let resolveUrl!: (url: string) => void
+    let resolveProbe!: (codec: 'hevc') => void
+    const spawn = vi.fn(() => makeFakeChild() as unknown as ChildProcess)
+    const probeVideoCodec = vi.fn(() => new Promise<'hevc'>((resolve) => {
+      resolveProbe = resolve
+    }))
+
+    const host = new ModernCameraHost({
+      api,
+      log: makeLog(),
+      client: {
+        getSnapshot: vi.fn(async () => JPEG),
+      },
+      urls: {
+        get: vi.fn()
+          .mockImplementationOnce(() => new Promise<string>((resolve) => {
+            resolveUrl = resolve
+          }))
+          .mockResolvedValueOnce('rtsps://10.0.0.1:7441/cam2'),
+        evict: vi.fn(),
+      },
+      caps: CAPS_VAAPI,
+      probeVideoCodec,
+      spawn,
+    })
+
+    // 1. Disposed while awaiting urls.get().
+    const acc1 = new RealHapAccessory('DisposedUrl', hap.uuid.generate('disposed-url'))
+    acc1.addService(hap.Service.MotionSensor, 'DisposedUrl Motion', 'motion')
+    host.attachCamera({
+      accessory: acc1 as unknown as PlatformAccessory,
+      deviceId: 'du1',
+      label: 'DisposedUrl',
+      isDoorbell: false,
+      settings: () => ({ quality: 'auto', audio: false, recording: 'on-demand' }),
+    })
+    const demand1 = capturedDelegate.tierDemandStarted(makeTierStream({
+      sensorUUID: hap.uuid.generate('du1:main').toLowerCase(),
+    }), new AbortController().signal)
+    host.dispose(acc1.UUID)
+    resolveUrl('rtsps://10.0.0.1:7441/cam1')
+    await demand1
+    expect(probeVideoCodec).not.toHaveBeenCalled()
+    expect(spawn).not.toHaveBeenCalled()
+
+    // 2. Disposed while awaiting detectInputCodec().
+    const acc2 = new RealHapAccessory('DisposedProbe', hap.uuid.generate('disposed-probe'))
+    acc2.addService(hap.Service.MotionSensor, 'DisposedProbe Motion', 'motion')
+    host.attachCamera({
+      accessory: acc2 as unknown as PlatformAccessory,
+      deviceId: 'du2',
+      label: 'DisposedProbe',
+      isDoorbell: false,
+      settings: () => ({ quality: 'auto', audio: false, recording: 'on-demand' }),
+    })
+    const demand2 = capturedDelegate.tierDemandStarted(makeTierStream({
+      sensorUUID: hap.uuid.generate('du2:main').toLowerCase(),
+    }), new AbortController().signal)
+    await vi.waitFor(() => expect(probeVideoCodec).toHaveBeenCalledTimes(1))
+    host.dispose(acc2.UUID)
+    resolveProbe('hevc')
+    await demand2
+    expect(spawn).not.toHaveBeenCalled()
+
+    host.stopAll()
+  })
 })

@@ -556,9 +556,7 @@ export class ModernTalkbackSink implements TalkbackSink, Disposable {
   private scheduleFlush(): void {
     if (this.paceTimer || this.disposed || this.failed)
       return
-    const next = this.pacedQueue[0]
-    if (!next)
-      return
+    const next = this.pacedQueue[0]!
     const delayMs = Math.max(0, Math.ceil(next.dueAtMs - this.now()))
     this.paceTimer = setTimeout(() => {
       this.paceTimer = undefined
@@ -568,8 +566,6 @@ export class ModernTalkbackSink implements TalkbackSink, Disposable {
   }
 
   private flushDue(): void {
-    if (this.disposed || this.failed)
-      return
     const nowMs = this.now()
     while (this.pacedQueue.length > 0 && this.pacedQueue[0]!.dueAtMs <= nowMs) {
       const next = this.pacedQueue.shift()!

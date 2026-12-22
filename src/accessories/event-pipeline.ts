@@ -242,8 +242,6 @@ export class EventPipeline {
       return []
 
     const timer = setTimeout(() => {
-      if (this.stopped)
-        return
       const changes = this.end(routed.eventId)
       if (this.checkTracked(routed.deviceId))
         this.dispatch(changes)

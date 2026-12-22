@@ -508,6 +508,19 @@ describe('protectClient talkback conflicts', () => {
 
     expect(http).toHaveBeenCalledTimes(1)
   })
+  it('passes channel and highQuality query parameters on getSnapshot', async () => {
+    const jpeg = Buffer.from([0xFF, 0xD8, 0xFF, 0xD9])
+    const { client, http } = harness(async () => ({
+      status: 200,
+      headers: { 'content-type': 'image/jpeg' },
+      body: jpeg,
+    }))
+
+    const result = await client.getSnapshot('cam1', { highQuality: true, channel: 'package' })
+
+    expect(result).toEqual(jpeg)
+    expect(http.mock.calls[0]![0]).toBe('https://192.168.1.1/proxy/protect/integration/v1/cameras/cam1/snapshot?highQuality=true&channel=package')
+  })
 })
 
 describe('protectClient shared ConsoleTrust', () => {

@@ -153,8 +153,6 @@ export class SnapshotCache {
     const h = sanitizeDimension(height)
     if (w === undefined || h === undefined)
       return Promise.reject(new Error(`Invalid snapshot dimensions ${width}x${height}.`))
-    if (signal?.aborted)
-      return Promise.reject(abortError(signal, ABORT_MESSAGE))
 
     const args = [
       '-hide_banner',
