@@ -6,6 +6,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-22
+
+### Breaking Changes
+
+- Require Homebridge `^2.6.0` (shipping `@homebridge/hap-nodejs` 2.4.0), Node.js `^22.20.0 || ^24 || ^26`, and `@homebridge/plugin-ui-utils` `^2.3.1` (#85).
+- Move all cameras exclusively to HAP-NodeJS 2.4's modern iOS 27 `CameraController` (`cameraCapabilities`), requiring Apple Home hubs on iOS 27+ (ADR-0001) (#86).
+- Expose a doorbell's Package Lens natively as a secondary view-only `PACKAGE` video sensor on the single Doorbell Bridged Accessory instead of registering a separate Bridged Accessory; any cached v1.x separate package accessory is automatically removed by the standard removal sweep (#94).
+
+### Added
+
+- Modern iOS 27 `ModernCameraHost` (`src/accessories/modern-camera.ts`) and abort-aware `SnapshotCache` (`src/protect/snapshot-cache.ts`) built on HAP-NodeJS 2.4 `cameraCapabilities`, replacing the legacy SRTP streaming, UDP port reservation, custom HKSV1 prebuffer, and ISO-BMFF splitter stack (#86).
+- Three HEVC Tiers (`2688×1512@30` at 3000 kbps, `1280×720@30` at 768 kbps, and `640×360@15` at 180 kbps for Apple Watch away views) with cached per-camera input video codec detection — remuxing native HEVC Protect Substreams with zero video transcoding (`-c:v copy`) and automatically falling back to probed HEVC encoding (`hevc_qsv`, `hevc_vaapi`, `libx265`) for H.264 cameras, plus low-delay Opus audio (#86).
+- Native HKSV3 recording defaulting to `on-demand` (`recording: { prebuffer: false }`) so away-from-home WebRTC views work out of the box with zero idle stream load, with per-camera `prebuffer` (5-second pre-motion buffer, backward-compatible with `hksv: true`) and explicit `off` (`recording: false`) modes plus matching settings UI controls and away-view warnings (#86).
+- Modern two-way audio via `ModernTalkbackSink` (`src/protect/talkback.ts`), unpacking plain RTP Opus packets, pacing clumped WebRTC packets by RTP timestamp, streaming Ogg Opus to FFmpeg into Protect talkback sessions, handling HTTP `409` busy conflicts cleanly, and binding teardown to talker disposal (`[Symbol.dispose]`) (#95).
+- Native HAP-NodeJS 2.4 camera lifecycle hooks: `CameraController.updateSourceState` (`available`, `recovering`, `away`) driven by Console/camera connectivity, `CameraOperatingModeIndicator` synced to the Protect camera status LED with ten-second Write Grace, and redacted `api.hap.onCameraProblem` logging (#95).
+- Live camera option updates (`audio`, `talkback`, `quality`, and `on-demand` ↔ `prebuffer` recording) via Homebridge 2.6 `PlatformAccessory.replaceController()` backed by live `config.json` reload, removing obsolete restart-required markers in the settings UI (#95, #92).
+- Project domain documentation: [GLOSSARY.md](GLOSSARY.md), [ADR-0001](docs/adr/0001-modern-ios27-camera-controller.md), [ADR-0002](docs/adr/0002-shared-esm-transport-for-ui-server.md), and the [December 2026 compatibility audit](docs/compatibility-audit-2026-12.md) (#85).
+
+### Changed
+
+- Update the vendored UniFi Protect Integration API contract to v7.4.119 (`spec/protect-7.4.119.openapi.json`) and regenerate `src/protect/schemas.ts` (#85).
+- Extend type-aware `ts/no-deprecated` ESLint enforcement to `homebridge-ui/**/*.js` in addition to `src/**/*.ts` and `test/**/*.ts`, verifying zero deprecated Homebridge, HAP-NodeJS, Node.js, or Plugin UI Utils usages (#85).
+- Consolidate startup FFmpeg capability probing into a single pass detecting HEVC encoders (`hevc_qsv`, `hevc_vaapi`, `libx265`) and `libopus`, make `FfmpegProcess` a pure process runner with no process-wide stream globals, forward per-camera `maxStreams` to both local and WebRTC sessions, and run discovery reconciliation synchronously (#93, #92).
+- Consolidate `CameraAccessory`, `LightAccessory`, and `ChimeAccessory` into stateful Bridged Accessory modules (`sync`/`dispose`) composing `WriteGrace<T>` and shared internal helpers, removing all 7 module-level `WeakMap`/`WeakSet` globals from `src/accessories/chime.ts` (#87).
+- Unify camera sensor taxonomy into one typed `SensorSubtype` union and `SENSOR_DESCRIPTORS` table (`src/accessories/sensors.ts`), collapse `router.ts` and `tracker.ts` into a deep in-process `EventPipeline` (`src/accessories/event-pipeline.ts`), and forward camera motion through `CameraController.updateMotionDetected` (#90).
+- Extract a deep `ConfigStore` (`homebridge-ui/public/config-store.js`), keep `config-ops.js` strictly pure (moving DOM builders to `ui-render.js` and removing `globalThis.homebridge` lookups and dead `renderDeviceHeader`), adopt `@homebridge/plugin-ui-utils/ui.interface` and `MockHomebridgePluginUi`, mark `apiKey` with `"format": "password"` in `config.schema.json`, and share one plain-ESM host/TLS/HTTPS transport (`homebridge-ui/transport.js` per ADR-0002) across the UI server and runtime plugin (#88).
+- Extract a shared `ConsoleTrust` adapter (`src/protect/trust.ts`) injected read-only into `ProtectClient` and `ProtectEvents` and an in-process `InventoryReconciler` (`src/reconciler.ts`), slimming `UniFiProtectPlatform` (`src/platform.ts`) into a thin Homebridge v2 dynamic platform adapter (#91).
+
+### Fixed
+
+- Skip UniFi Protect platform startup and Bridged Accessory registration when HAP is disabled (`api.isHapEnabled?.() === false`) or set to `externalsOnly` (`api.isHapExternalsOnly?.() === true`) (#85).
+- Pass the existing `motion` `MotionSensor` service via `sensors: { motion }` and declare `MotionEnabled` and `ContributingSensors` as optional characteristics before controller configuration so HAP-NodeJS 2.4 preserves recording sensor links across restarts with zero startup characteristic warnings (#85, #86).
+- Apply ten-second Write Grace to camera status LED updates on real-time `deviceUpdate` frames as well as inventory reconciliation, and sanitize Console-supplied device names with `safeText` and surrogate-safe `boundedName` across camera, light, and chime services (#87).
+- Enforce strict Console host validation in `src/config.ts` and an absolute request deadline (replacing idle `req.setTimeout`) in `homebridge-ui/server.js` (#88).
+- Harden modern camera and transport edge cases: transcode pinned HEVC Substreams when `scaleToTier` is active, guard `detectInputCodec` against pre-spawn cancellation and unhandled rejections, prevent `decodeKeyframe` stderr pipe deadlocks with a 10-second decode timeout, validate RTP talkback destinations and bound Ogg Opus page payloads, retain un-stopped processes on live `replaceCamera` for shutdown retry, redact RFC 4572 `a=fingerprint:sha-256` DTLS fingerprints, evict stale RTSPS URLs on probe/exit failures and clear them on shutdown, preserve `consoleSourceState` across empty-inventory responses, and reject cleanly when `fetchConsoleCert` closes before TLS handshake completion (#92).
+
 ## [1.0.5] - 2026-11-25
 
 ### Added

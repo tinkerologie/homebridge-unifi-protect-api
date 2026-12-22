@@ -1,7 +1,9 @@
+import type { PluginConfig } from '@homebridge/plugin-ui-utils/ui.interface'
 import { readFileSync } from 'node:fs'
+import { MockHomebridgePluginUi, MockHomebridgeUiToastHelper } from '@homebridge/plugin-ui-utils/ui.mock'
 import { describe, expect, it } from 'vitest'
 import { startUi } from '../homebridge-ui/public/app.js'
-import { FakeElement } from './config-ops.test.js'
+import { FakeElement } from './support/fake-dom.js'
 
 // index.html's behaviour used to live in a `<script type="module">` inside the
 // markup, where eslint resolved no config and no test could import it. That is
@@ -11,23 +13,22 @@ import { FakeElement } from './config-ops.test.js'
 // `report()` runs before discovery, ONE throw left the settings page with no
 // devices and a dead Test Connection button.
 //
-// So the fake below is deliberately UNFORGIVING: `toast` is a class whose
-// methods go through `this`, exactly like the real one. The first reproduction
-// of this outage used an arrow-function toast that never touched `this` and
-// pronounced the broken page healthy.
+// So the fake below extends the official `MockHomebridgeUiToastHelper` while
+// remaining UNFORGIVING: its methods go through `this`, matching the real
+// runtime's `_postMessage` binding requirement.
 
-class FakeToast {
+class FakeToast extends MockHomebridgeUiToastHelper {
   messages: { kind: string, text: string }[] = []
 
   _postMessage(kind: string, text: string) {
     this.messages.push({ kind, text })
   }
 
-  success(text: string) {
+  override success(text: string) {
     this._postMessage('success', text)
   }
 
-  error(text: string) {
+  override error(text: string) {
     this._postMessage('error', text)
   }
 }
@@ -104,9 +105,11 @@ const FIRST_SIGHT: CertResult = {
 }
 
 interface HomebridgeOptions {
+  /** Initial plugin config blocks returned by `getPluginConfig()`. */
+  initialConfig?: PluginConfig[]
   /** Rejects the write when it returns a message, otherwise the write lands. */
   rejectUpdate?: () => string | undefined
-  /** Rejects the config.json write itself — the debounced half of a save. */
+  /** Rejects the config.json write itself — the delayed half of a save. */
   rejectSave?: () => string | undefined
   rejectRequest?: (path: string) => string | undefined
   /**
@@ -119,54 +122,88 @@ interface HomebridgeOptions {
   cert?: CertResult
 }
 
-function makeHomebridge({ rejectUpdate = () => undefined, rejectSave = () => undefined, rejectRequest = () => undefined, holdUpdate = () => undefined, holdRequest = () => undefined, cert = FIRST_SIGHT }: HomebridgeOptions = {}) {
-  const requests: { path: string, payload: Record<string, unknown> }[] = []
-  const updates: Record<string, unknown>[] = []
-  let saves = 0
-  return {
-    toast: new FakeToast(),
-    requests,
-    updates,
-    saved: () => saves,
-    /** The config the runtime is holding — what a reload would show. */
-    stored: () => updates.at(-1),
-    getPluginConfig: async () => [
+class TestHomebridgeUi extends MockHomebridgePluginUi {
+  override toast = new FakeToast()
+  readonly requests: { path: string, payload: Record<string, unknown> }[] = []
+  readonly updates: PluginConfig[] = []
+  private saves = 0
+  private layoutFixes = 0
+  private readonly options: Required<Omit<HomebridgeOptions, 'initialConfig'>>
+
+  constructor(options: HomebridgeOptions = {}) {
+    super()
+    this.mockPluginConfig = options.initialConfig ?? [
       {
         platform: 'UniFiProtect',
         name: 'UniFi Protect',
         host: '10.0.0.1',
         apiKey: 'k',
       },
-    ],
-    updatePluginConfig: async ([next]: [Record<string, unknown>]) => {
-      await holdUpdate()
-      const failure = rejectUpdate()
-      if (failure)
-        throw new Error(failure)
-      updates.push(structuredClone(next))
-    },
-    savePluginConfig: async () => {
-      const failure = rejectSave()
-      if (failure)
-        throw new Error(failure)
-      saves++
-    },
-    request: async (path: string, payload: Record<string, unknown>) => {
-      requests.push({ path, payload })
-      await holdRequest(path)
-      const failure = rejectRequest(path)
-      if (failure)
-        throw new Error(failure)
-      if (path === '/console-cert')
-        return cert
-      if (path === '/test-connection')
-        return { nvrName: 'Dream Machine', version: '5.0.0' }
-      return {
-        devices: [CAMERA, CHIME],
-      }
-    },
-    fixScrollHeight: () => {},
+    ]
+    this.options = {
+      rejectUpdate: options.rejectUpdate ?? (() => undefined),
+      rejectSave: options.rejectSave ?? (() => undefined),
+      rejectRequest: options.rejectRequest ?? (() => undefined),
+      holdUpdate: options.holdUpdate ?? (() => undefined),
+      holdRequest: options.holdRequest ?? (() => undefined),
+      cert: options.cert ?? FIRST_SIGHT,
+    }
   }
+
+  saved() {
+    return this.saves
+  }
+
+  stored() {
+    return this.updates.at(-1)
+  }
+
+  layoutFixCount() {
+    return this.layoutFixes
+  }
+
+  override fixScrollHeight() {
+    // Goes through `this` deliberately so detaching `homebridge.fixScrollHeight`
+    // fails just like detaching `homebridge.toast.success`.
+    this.layoutFixes++
+  }
+
+  override async updatePluginConfig(pluginConfig: PluginConfig[]): Promise<PluginConfig[]> {
+    await this.options.holdUpdate()
+    const failure = this.options.rejectUpdate()
+    if (failure)
+      throw new Error(failure)
+    const next = pluginConfig[0] ?? {}
+    this.updates.push(structuredClone(next))
+    return super.updatePluginConfig(pluginConfig)
+  }
+
+  override async savePluginConfig(): Promise<void> {
+    const failure = this.options.rejectSave()
+    if (failure)
+      throw new Error(failure)
+    this.saves++
+    return super.savePluginConfig()
+  }
+
+  override async request(path: string, payload: Record<string, unknown> = {}): Promise<unknown> {
+    this.requests.push({ path, payload })
+    await this.options.holdRequest(path)
+    const failure = this.options.rejectRequest(path)
+    if (failure)
+      throw new Error(failure)
+    if (path === '/console-cert')
+      return this.options.cert
+    if (path === '/test-connection')
+      return { consoleName: 'Dream Machine', version: '5.0.0' }
+    return {
+      devices: [CAMERA, CHIME],
+    }
+  }
+}
+
+function makeHomebridge(options: HomebridgeOptions = {}) {
+  return new TestHomebridgeUi(options)
 }
 
 /** Depth-first walk, so a control can be found wherever the page put it. */
@@ -310,7 +347,7 @@ describe('test connection, end to end', () => {
       'expose',
       'audio',
       'talkback',
-      'hksv',
+      'recording',
       'packageCamera',
       'quality',
     ])
@@ -357,19 +394,19 @@ describe('a rejected write rolls back', () => {
     findAll(doc.getElementById('device-list'), el => el.dataset.id === 'cam1')[0]?.dispatch('click')
 
     const detail = doc.getElementById('device-detail')
-    const hksv = byId(detail, 'cam1-hksv')
-    expect(hksv.checked).toBe(false)
+    const audio = byId(detail, 'cam1-audio')
+    expect(audio.checked).toBe(false)
 
     fail = true
-    hksv.checked = true
-    await hksv.fire('change')
+    audio.checked = true
+    await audio.fire('change')
 
-    expect(hksv.checked).toBe(false)
+    expect(audio.checked).toBe(false)
     expect(homebridge.toast.messages.at(-1)).toEqual({ kind: 'error', text: 'Could not save config.json: read-only file system' })
     // The badge follows the restored config, so it cannot claim an override
     // that was never written.
-    expect(hksv.parent?.textContent).toContain('default')
-    expect(hksv.parent?.textContent).not.toContain('overridden')
+    expect(audio.parent?.textContent).toContain('default')
+    expect(audio.parent?.textContent).not.toContain('overridden')
 
     // A later successful write carries no trace of the rejected override.
     fail = false
@@ -433,11 +470,10 @@ describe('a rejected write rolls back', () => {
     expect(doc.getElementById('device-list').textContent).toBe('')
   })
 
-  // `save()` recorded `savedConfig = config` AFTER its await — the newest
-  // value, not the one that had just been accepted. With two writes in flight
-  // the first one's success marked the SECOND, still-pending value as saved, so
-  // when that one was refused the rollback restored the rejected value and the
-  // next unrelated save wrote it to disk.
+  // `ConfigStore` serializes overlapping writes so each mutation builds on the
+  // last accepted snapshot: when the first lands and the second is refused, the
+  // rollback restores the first accepted state and never smuggles the refused
+  // value into a later write.
   it('does not mark a rejected value as saved when two writes overlap', async () => {
     const gates: (() => void)[] = []
     let update = 0
@@ -457,11 +493,16 @@ describe('a rejected write rolls back', () => {
     const first = maxStreams.fire('change')
     ffmpegPath.value = '/usr/bin/ffmpeg'
     const second = ffmpegPath.fire('change')
-    expect(gates).toHaveLength(2)
 
-    // The first write lands, the second is refused — in that order.
+    // Serialized: only the first write enters updatePluginConfig initially.
+    await Promise.resolve()
+    expect(gates).toHaveLength(1)
+
+    // The first write lands, then the second enters and is refused.
     gates[0]?.()
     await first
+    await Promise.resolve()
+    expect(gates).toHaveLength(2)
     gates[1]?.()
     await second
 
@@ -478,7 +519,7 @@ describe('a rejected write rolls back', () => {
 
   // `updatePluginConfig` only updates the runtime's in-memory copy;
   // `savePluginConfig` is what writes config.json, and it runs later inside the
-  // debounce — long after `save()` returned `true`. Nothing can roll back by
+  // save delay — long after `save()` returned `true`. Nothing can roll back by
   // then, so the failure has to be stated rather than swallowed.
   it('says the settings are not on disk when the config.json write fails', async () => {
     const { doc, homebridge, win } = await start({
@@ -510,57 +551,83 @@ describe('the switch keeps its accessible name on the live page', () => {
     findAll(doc.getElementById('device-list'), el => el.dataset.id === 'cam1')[0]?.dispatch('click')
 
     const detail = doc.getElementById('device-detail')
-    const hksv = byId(detail, 'cam1-hksv')
-    hksv.checked = true
-    await hksv.fire('change')
+    const audio = byId(detail, 'cam1-audio')
+    audio.checked = true
+    await audio.fire('change')
     expect(homebridge.stored()?.devices).toEqual({
-      cam1: { hksv: true },
+      cam1: { audio: true },
     })
 
-    const wrap = hksv.parent
+    const wrap = audio.parent
     if (!wrap)
       throw new Error('the toggle has no wrapper')
     const caption = findAll(wrap, el => el.tagName === 'LABEL')[0]
-    // The accessible name is the label's text and nothing else. It used to
-    // read "HomeKit Secure Video restart required overridden reset".
-    expect(caption?.textContent).toBe('HomeKit Secure Video')
-    // All three are still ON the page, as siblings of the label.
-    expect(wrap.textContent).toContain('restart required')
+    expect(caption?.textContent).toBe('Live view audio')
+    expect(wrap.textContent).not.toContain('restart required')
     expect(wrap.textContent).toContain('overridden')
     const reset = findAll(wrap, el => el.tagName === 'BUTTON')[0]
     expect(reset?.textContent).toBe('reset')
     expect(reset?.parent).toBe(wrap)
-    // A button nested in a label is the invalid part.
     expect(findAll(caption!, el => el.tagName === 'BUTTON')).toHaveLength(0)
-    // Bootstrap renders a switch only while these survive.
     expect(wrap.className.split(' ')).toEqual(expect.arrayContaining(['form-check', 'form-switch']))
-    expect(hksv.className.split(' ')).toContain('form-check-input')
+    expect(audio.className.split(' ')).toContain('form-check-input')
 
     // And reset really resets: the override goes, the switch follows.
     await reset?.fire('click')
-    expect(hksv.checked).toBe(false)
+    expect(audio.checked).toBe(false)
     expect(homebridge.stored()?.devices).toEqual({})
   })
 
-  // Unnesting them fixed the NAME and broke the DESCRIPTION: a screen-reader
-  // user heard "Two-way audio" and was never told a restart was required, while
-  // sighted users still saw the badge. Both properties, on the live page.
-  it('describes the restart requirement and the override state to the control', async () => {
+  it('shows the away-from-home WebRTC warning only when recording is set to off', async () => {
+    const { doc, homebridge } = await start()
+    await doc.getElementById('test').fire('click')
+    findAll(doc.getElementById('device-list'), el => el.dataset.id === 'cam1')[0]?.dispatch('click')
+
+    const detail = doc.getElementById('device-detail')
+    const recording = byId(detail, 'cam1-recording')
+    expect(recording.value).toBe('on-demand')
+    const alerts = () => findAll(detail, el => el.className.includes('alert-warning'))
+    expect(alerts().some(el => el.style.display !== 'none' && el.textContent.includes('WebRTC'))).toBe(false)
+
+    recording.value = 'off'
+    await recording.fire('change')
+    expect(homebridge.stored()?.devices).toEqual({
+      cam1: { recording: 'off' },
+    })
+    expect(alerts().some(el => el.style.display !== 'none' && el.textContent.includes('WebRTC'))).toBe(true)
+
+    recording.value = 'prebuffer'
+    await recording.fire('change')
+    expect(homebridge.stored()?.devices).toEqual({
+      cam1: { recording: 'prebuffer' },
+    })
+    expect(alerts().some(el => el.style.display !== 'none' && el.textContent.includes('WebRTC'))).toBe(false)
+  })
+
+  // Live-reloaded toggles (`audio`, `talkback`) drop the obsolete restart
+  // marker, while `recording` keeps both its restart requirement and override
+  // state linked through `aria-describedby`.
+  it('omits obsolete restart badges on live-reloaded controls and describes restart + override on recording', async () => {
     const { doc } = await start()
     await doc.getElementById('test').fire('click')
     findAll(doc.getElementById('device-list'), el => el.dataset.id === 'cam1')[0]?.dispatch('click')
 
     const detail = doc.getElementById('device-detail')
     const talkback = byId(detail, 'cam1-talkback')
-    const wrap = talkback.parent
-    if (!wrap)
+    const talkbackWrap = talkback.parent
+    if (!talkbackWrap)
       throw new Error('the toggle has no wrapper')
+    expect(findAll(talkbackWrap, el => el.tagName === 'LABEL')[0]?.textContent).toBe('Two-way audio')
+    expect(talkbackWrap.textContent).not.toContain('restart required')
 
-    // The name is still the label and nothing else.
-    expect(findAll(wrap, el => el.tagName === 'LABEL')[0]?.textContent).toBe('Two-way audio')
+    const recording = byId(detail, 'cam1-recording')
+    const recordingWrap = recording.parent
+    if (!recordingWrap)
+      throw new Error('the recording select has no wrapper')
+    expect(findAll(recordingWrap, el => el.tagName === 'LABEL')[0]?.textContent).toBe('HomeKit Secure Video')
 
     // Resolved against the page: an id pointing at no element describes nothing.
-    const description = () => (talkback.getAttribute('aria-describedby') ?? '')
+    const description = () => (recording.getAttribute('aria-describedby') ?? '')
       .split(' ')
       .filter(Boolean)
       .map(id => byId(detail, id).textContent)
@@ -568,8 +635,8 @@ describe('the switch keeps its accessible name on the live page', () => {
     expect(description()).toContain('restart required')
     expect(description()).toContain('default')
 
-    talkback.checked = true
-    await talkback.fire('change')
+    recording.value = 'prebuffer'
+    await recording.fire('change')
     expect(description()).toContain('restart required')
     expect(description()).toContain('overridden')
     // Rebuilding the badge must not leave a dangling id behind either — byId
@@ -579,11 +646,11 @@ describe('the switch keeps its accessible name on the live page', () => {
 })
 
 describe('pending writes are flushed on the way out', () => {
-  it('flushes the debounced disk write on pagehide', async () => {
+  it('flushes the pending disk write on pagehide', async () => {
     const { doc, homebridge, win } = await start()
     doc.getElementById('ffmpegPath').value = '/usr/bin/ffmpeg'
     await doc.getElementById('ffmpegPath').fire('change')
-    // Still inside the one-second debounce window.
+    // Still inside the one-second save delay.
     expect(homebridge.saved()).toBe(0)
 
     win.dispatch('pagehide')
@@ -592,7 +659,7 @@ describe('pending writes are flushed on the way out', () => {
 
   // The other handler, and the one that actually fires when the settings modal
   // is closed rather than the whole page unloaded.
-  it('flushes the debounced disk write when the page is hidden', async () => {
+  it('flushes the pending disk write when the page is hidden', async () => {
     const { doc, homebridge } = await start()
     doc.getElementById('ffmpegPath').value = '/usr/bin/ffmpeg'
     await doc.getElementById('ffmpegPath').fire('change')
@@ -642,20 +709,9 @@ describe('discovered device cache', () => {
   })
 
   it('renders the device list from the cache on load without a /discover request', async () => {
-    // Build a homebridge fake that already has cached devices in the config.
     const cachedDevices = [CAMERA, CHIME]
-    const doc = makePage()
-    const win = new FakeElement('window')
-    const requests: { path: string, payload: Record<string, unknown> }[] = []
-    const updates: Record<string, unknown>[] = []
-    let saves = 0
-    const homebridge = {
-      toast: new FakeToast(),
-      requests,
-      updates,
-      saved: () => saves,
-      stored: () => updates.at(-1),
-      getPluginConfig: async () => [
+    const { doc, homebridge } = await start({
+      initialConfig: [
         {
           platform: 'UniFiProtect',
           name: 'UniFi Protect',
@@ -664,28 +720,29 @@ describe('discovered device cache', () => {
           discoveredDevices: cachedDevices,
         },
       ],
-      updatePluginConfig: async ([next]: [Record<string, unknown>]) => { updates.push(structuredClone(next)) },
-      savePluginConfig: async () => { saves++ },
-      request: async (path: string, payload: Record<string, unknown>) => {
-        requests.push({ path, payload })
-        if (path === '/console-cert')
-          return FIRST_SIGHT
-        if (path === '/test-connection')
-          return { nvrName: 'Dream Machine', version: '5.0.0' }
-        return {
-          devices: [CAMERA, CHIME],
-        }
-      },
-      fixScrollHeight: () => {},
-    }
-
-    await startUi(doc, homebridge, win)
+    })
 
     // The device list must be populated from the cache — no /discover request.
-    const discoverRequests = requests.filter(r => r.path === '/discover')
+    const discoverRequests = homebridge.requests.filter(r => r.path === '/discover')
     expect(discoverRequests).toHaveLength(0)
 
     const rows = findAll(doc.getElementById('device-list'), el => Boolean(el.dataset.id))
     expect(rows.map(row => row.textContent)).toEqual(['Front Door', 'Ding Dong'])
+  })
+})
+
+describe('layout height notifications use injected homebridge, never globals', () => {
+  it('calls homebridge.fixScrollHeight on tab switches and device selection', async () => {
+    const { doc, homebridge } = await start()
+    const initialCount = homebridge.layoutFixCount()
+
+    const tabs = findAll(doc.root, el => el.attributes.role === 'tab')
+    tabs[1]?.dispatch('click')
+    expect(homebridge.layoutFixCount()).toBe(initialCount + 1)
+
+    await doc.getElementById('test').fire('click')
+    const beforeSelect = homebridge.layoutFixCount()
+    findAll(doc.getElementById('device-list'), el => el.dataset.id === 'cam1')[0]?.dispatch('click')
+    expect(homebridge.layoutFixCount()).toBe(beforeSelect + 1)
   })
 })

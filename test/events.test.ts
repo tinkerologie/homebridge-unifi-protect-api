@@ -129,6 +129,27 @@ describe('protectEvents', () => {
     events.stop()
   })
 
+  it('reads the pinned certificate dynamically from an injected trust anchor with no mutable consoleCert field', () => {
+    let cert: string | undefined
+    const events = makeEvents({
+      consoleCert: undefined,
+      trust: {
+        getCert: () => cert,
+      },
+    })
+
+    expect('consoleCert' in events).toBe(false)
+
+    events.start()
+    expect(FakeSocket.instances).toEqual([])
+
+    cert = TRUSTED_PEM
+    events.start()
+    expect(FakeSocket.instances).toHaveLength(2)
+    expect((FakeSocket.instances[0]!.options as { ca: string[] }).ca).toEqual([TRUSTED_PEM])
+    events.stop()
+  })
+
   it('emits parsed device updates', () => {
     const events = makeEvents()
     const seen: unknown[] = []
@@ -577,6 +598,53 @@ describe('protectEvents', () => {
     await vi.advanceTimersByTimeAsync(120_000)
 
     expect(FakeSocket.instances).toHaveLength(countAtRestart)
+    events.stop()
+  })
+
+  it('emits disconnected when an active subscription drops, and not on clean stop()', () => {
+    const events = makeEvents()
+    const dropped: string[] = []
+    events.on('disconnected', channel => dropped.push(channel))
+
+    events.start()
+    const [devicesSocket, eventsSocket] = FakeSocket.instances
+    // Dropping before the first open does not emit disconnected.
+    devicesSocket!.fail()
+    expect(dropped).toEqual([])
+
+    // Once connected, an unexpected drop emits disconnected for that channel.
+    eventsSocket!.open()
+    eventsSocket!.fail()
+    expect(dropped).toEqual(['events'])
+
+    // Clean stop() must not emit disconnected.
+    events.stop()
+    expect(dropped).toEqual(['events'])
+  })
+
+  it('does not dial remaining channels when stop() is called while start() is connecting', () => {
+    let events!: ProtectEvents
+    const factory = vi.fn((url: string, opts?: unknown) => {
+      const socket = new FakeSocket(url, opts)
+      events.stop()
+      return socket as never
+    })
+    events = makeEvents({ socketFactory: factory })
+
+    events.start()
+
+    expect(factory).toHaveBeenCalledTimes(1)
+  })
+
+  it('logs stringified non-Error exceptions thrown by subscription listeners', () => {
+    const events = makeEvents()
+    events.on('deviceUpdate', () => {
+      // eslint-disable-next-line no-throw-literal
+      throw 'raw string failure'
+    })
+    events.start()
+    FakeSocket.instances[0]!.send(JSON.stringify({ type: 'update' }))
+    expect(log.warn.mock.calls.flat().join(' ')).toContain('raw string failure')
     events.stop()
   })
 })

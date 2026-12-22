@@ -84,14 +84,14 @@ Make sure that the driver can open the device:
 docker exec homebridge vainfo --display drm --device /dev/dri/renderD128
 ```
 
-The output shows the Intel driver and H.264 encoding support.
+The output shows the Intel driver and HEVC encoding support.
 Then do a test of the encoding with a target bitrate:
 
 ```sh
 docker exec homebridge /usr/bin/ffmpeg -hide_banner \
     -f lavfi -i nullsrc=s=1280x720:r=30:d=0.1 \
     -vaapi_device /dev/dri/renderD128 -vf format=nv12,hwupload \
-    -c:v h264_vaapi -b:v 600k -f null -
+    -c:v hevc_vaapi -b:v 600k -f null -
 ```
 
 This command uses generated frames. It must finish with exit code 0. If the command
@@ -107,7 +107,7 @@ Then do these steps:
 3. Restart Homebridge or the child bridge of the plugin.
 
 The startup log shows `hardware encoding
-(h264_qsv)` or `hardware encoding (h264_vaapi)`. The message `software encoding (libx264)`
+(hevc_qsv)` or `hardware encoding (hevc_vaapi)`. The message `software encoding (libx265)`
 means that no hardware encoder passed the probe. In this case, examine the device mapping,
 permissions, driver installation, and FFmpeg path. The plugin tries QSV first, then
 VAAPI. If both fail, it uses software encoding.

@@ -322,9 +322,9 @@
   <div class="card card-body mb-2">
     <div class="uip-card-title mb-3"><span>Live view</span> <span class="text-body-secondary small fw-normal">applies to the whole host</span></div>
     <div class="mb-3">
-      <label class="form-label" for="maxStreams">Maximum concurrent live views</label>
+      <label class="form-label" for="maxStreams">Maximum concurrent live views per camera</label>
       <input class="form-control" id="maxStreams" type="number" min="1" max="16" step="1" placeholder="auto" style="max-width: 8rem">
-      <div class="form-text">Blank picks from the encoder found: 6 with hardware, 2 with software.</div>
+      <div class="form-text">Applies per camera to local and WebRTC away views. Blank uses the HAP-NodeJS defaults.</div>
     </div>
     <div>
       <label class="form-label" for="ffmpegPath">ffmpeg path</label>
@@ -401,8 +401,8 @@
 
   <h6>Defaults</h6>
   <dl>
-    <dt>Maximum concurrent live views</dt>
-    <dd>A cap for the whole host, not per camera. Blank picks from the encoder found - 6 with hardware, 2 with software. A request past the cap is refused with a logged reason instead of overloading the machine. <strong>Restart required.</strong></dd>
+    <dt>Maximum concurrent live views per camera</dt>
+    <dd>Maximum concurrent local and WebRTC away-from-home live-view sessions per camera. Blank uses the HAP-NodeJS defaults. HAP-NodeJS shares one active stream per Tier across viewers. <strong>Restart required.</strong></dd>
     <dt>ffmpeg path</dt>
     <dd>Blank searches /usr/bin, /usr/local/bin, then PATH. <strong>Restart required.</strong></dd>
     <dt>iCloud+ plan</dt>
@@ -416,24 +416,23 @@
     <dt>Expose in HomeKit</dt>
     <dd>Whether this device is bridged at all. Takes effect on the next discovery.</dd>
     <dt>Live view quality</dt>
-    <dd><em>Auto</em> follows the resolution HomeKit asks for: 640×360 and below uses the low substream, 1280×720 medium, larger high. Pinning a substream overrides that.</dd>
+    <dd><em>Auto</em> maps each HomeKit video Tier to the matching Protect Substream: High (2688×1512@30), Medium (1280×720@30), and Low (640×360@15, 180 kbps for Apple Watch away views). Pinning a Substream overrides that.</dd>
     <dt>Live view audio</dt>
-    <dd>HomeKit is told which audio codecs a camera offers once, when the accessory is set up. Turning audio <em>on</em> therefore only reaches HomeKit after a restart; turning it off applies to the next live view. <strong>Restart required.</strong></dd>
+    <dd>Sends low-delay Opus audio when requested by HomeKit. Off by default per camera. Applies live without restarting Homebridge.</dd>
     <dt>Two-way audio</dt>
-    <dd>Talk back through a camera with a speaker. Fixed at accessory setup for the same reason as audio. <strong>Restart required.</strong></dd>
+    <dd>Talk back through a camera with a speaker, both at home and away over WebRTC. Applies live without restarting Homebridge.</dd>
     <dt>HomeKit Secure Video</dt>
-    <dd>Off by default and enabled per camera. A recording camera runs one continuous ffmpeg whether or not anything moves - that is what lets a clip start <em>before</em> the motion - costing roughly 15% of one core each on hardware encoding. <strong>Restart required.</strong></dd>
-    <dt>Package camera</dt>
-    <dd>Offered only for cameras whose payload reports the downward lens. It appears as a second accessory, does not record, and therefore does not use one of your iCloud plan's camera slots. Takes effect on the next discovery.</dd>
+    <dd>Defaults to <em>On-demand</em>: recording services stay active so away-from-home WebRTC live views work out of the box with zero idle stream load. Choose <em>Prebuffered</em> for a continuous 5-second pre-motion buffer (switches live with <em>On-demand</em>). Choose <em>Off</em> only to remove recording services completely — on iOS 27, cameras with recording disabled show No Response when viewed away from home. Switching <em>Off</em> on or off needs a restart. <strong>Restart required.</strong></dd>
+    <dt>Package Lens</dt>
+    <dd>Offered only for doorbells whose payload reports the downward lens. Published as a native second video sensor inside the single Doorbell tile in Apple Home so you can switch lenses in place. Its Tiers are view-only, so continuous recording load is not doubled and it does not use an extra iCloud+ camera slot. <strong>Restart required.</strong></dd>
   </dl>
 
-  <h6>Hardware transcoding</h6>
-  <p>Every Protect camera streams HEVC and HomeKit accepts only H.264, so every live view is a transcode. At startup the plugin probes ffmpeg, prefers Intel Quick Sync then VAAPI, and trial-encodes each one rather than trusting <code>-encoders</code> to list it; software is the last resort. The encoder it settled on is logged at startup.</p>
-  <p>The difference is not marginal: measured on an i7-8700K with UHD 630, 20 seconds of 2688×1512 costs 1.79 s of CPU via VAAPI and 49.1 s via libx264 - about 27×. That is why the live-view cap defaults to 6 on hardware and 2 on software.</p>
-  <p>Seeing <code>h264_vaapi</code> rather than <code>h264_qsv</code> on an Intel host is normal, not a fault. A warning naming <code>libx264</code> means hardware acceleration is not reaching the process - most often the render device is not passed into the Docker container (<code>--device=/dev/dri</code>), or the Homebridge user is not in the <code>render</code> group. Run Homebridge with DEBUG logging to see which candidates were rejected and why.</p>
+  <h6>HEVC passthrough and hardware encoding</h6>
+  <p>Modern iOS 27 HomeKit cameras stream HEVC video and Opus audio directly. At first demand, the plugin inspects each camera's RTSPS Substream and caches its video codec: native HEVC Protect cameras are remuxed with zero video transcoding (<code>-c:v copy</code>), while older H.264 cameras automatically fall back to probed HEVC encoding (<code>hevc_qsv</code>, <code>hevc_vaapi</code>, or <code>libx265</code>).</p>
+  <p>At startup the plugin probes ffmpeg once, prefers Intel Quick Sync then VAAPI, and trial-encodes each candidate rather than trusting <code>-encoders</code> alone; software is the last resort. Seeing <code>hevc_vaapi</code> rather than <code>hevc_qsv</code> on an Intel host is normal. A warning naming software encoding means hardware acceleration is not reaching the process — check that <code>--device=/dev/dri</code> is passed into Docker and that the Homebridge user is in the <code>render</code> group.</p>
 
-  <h6>Recording and live views share the GPU</h6>
-  <p>A recording camera does <strong>not</strong> consume one of the concurrent live-view slots - that cap exists to protect interactive viewing, and a recording process is not an interactive viewer. The two do however share the same encoder. Several cameras recording continuously reduce the headroom available to live views, so on a host near its limit, lower the live-view cap rather than assuming the two budgets are independent.</p>
+  <h6>Shared Tiers and away-from-home views</h6>
+  <p>HAP-NodeJS 2.4 shares one stream per Tier across all concurrent viewers (at home and over WebRTC away from home) and handles HKSV3 recording uploads directly. Keeping recording on <em>On-demand</em> avoids any idle CPU or network load while keeping WebRTC away views working.</p>
 </div>
 
 <div id="tab-root"></div>

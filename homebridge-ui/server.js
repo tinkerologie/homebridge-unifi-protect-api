@@ -1,50 +1,20 @@
-import { Buffer } from 'node:buffer'
-import { createHash } from 'node:crypto'
-import { request as httpsRequest } from 'node:https'
-import { isIPv4, isIPv6 } from 'node:net'
 import process from 'node:process'
-import { connect } from 'node:tls'
 import { HomebridgePluginUiServer, RequestError } from '@homebridge/plugin-ui-utils'
+import { fetchConsoleCert, fingerprintOf, parseConsoleHost, pinnedHttpsRequest } from './transport.js'
 
 const fail = message => new RequestError(message, {})
 
-const HOSTNAME = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i
-const BRACKETED = /^\[([0-9a-f:.]+)\](?::(\d{1,5}))?$/i
-const PLAIN = /^([^:[\]]+)(?::(\d{1,5}))?$/
-
 /**
- * The console address as typed, trimmed and checked to be ONLY a host: a
- * hostname, an IPv4 address or a bracketed IPv6 address, with an optional
- * port. It is interpolated into a URL that carries the API key, so anything
- * else - a path, query, fragment, credentials or whitespace - would change
- * where that request goes (`1.2.3.4/x#` drops the API path entirely).
+ * Validates and normalizes the Console address using the shared ADR-0002
+ * helper, translating failures into user-facing `RequestError` messages.
  */
 function consoleHost(host) {
-  const trimmed = typeof host === 'string'
-    ? host.trim()
-    : ''
-  if (!trimmed)
+  const parsed = parseConsoleHost(host)
+  if (parsed.ok)
+    return parsed.host
+  if (parsed.reason === 'missing')
     throw fail('Enter the IP address or hostname of your UniFi console.')
-  const invalid = () => fail('That is not a valid console address. Enter only the IP address or hostname of your UniFi console (for example 192.168.1.1 or unifi.local), optionally with a port, and no https://, path or slashes. Put an IPv6 address in brackets, like [fd00::1].')
-
-  const bracketed = BRACKETED.exec(trimmed)
-  const plain = bracketed
-    ? null
-    : PLAIN.exec(trimmed)
-  const name = bracketed?.[1] ?? plain?.[1]
-  const port = bracketed?.[2] ?? plain?.[2]
-  if (name === undefined)
-    throw invalid()
-  const validName = bracketed
-    ? isIPv6(name)
-    // An all-numeric name is only ever meant as an IPv4 address - do not let
-    // `999.1.1.1` through as a "hostname".
-    : /^[\d.]+$/.test(name)
-      ? isIPv4(name)
-      : HOSTNAME.test(name)
-  if (!validName || (port !== undefined && !(Number(port) >= 1 && Number(port) <= 65_535)))
-    throw invalid()
-  return trimmed
+  throw fail('That is not a valid console address. Enter only the IP address or hostname of your UniFi console (for example 192.168.1.1 or unifi.local), optionally with a port, and no https://, path or slashes. Put an IPv6 address in brackets, like [fd00::1].')
 }
 
 function baseUrl(host) {
@@ -52,99 +22,16 @@ function baseUrl(host) {
 }
 
 /**
- * Pins a connection to one certificate. Mirrors `pinnedTlsOptions` in
- * src/protect/cert.ts - read the long comment there before touching this.
- * `checkServerIdentity` replaces the hostname check ONLY (the cert is issued
- * for the UDM hostname, not the IP) and is NOT a no-op: it re-verifies identity
- * by comparing the presented leaf against the trusted certificate byte for
- * byte, so certificate identity stays fully enforced.
- *
- * ponytail: duplicated rather than imported from ../dist/, for the same
- * reason httpsFetch below is - server.js is plain JS loaded outside the TS
- * build. Both copies are a handful of lines and are covered by tests; collapse
- * them only if the UI ever gains a build step.
+ * Fetch-shaped adapter over the shared pinned-TLS, absolute-deadline HTTPS
+ * transport (`./transport.js`, ADR-0002).
  */
-function pinned(pem) {
-  const trusted = Buffer.from(pem.replace(/-----[^-]*-----/g, '').replace(/\s+/g, ''), 'base64')
+async function httpsFetch(url, { headers, consoleCert, timeoutMs } = {}) {
+  const res = await pinnedHttpsRequest(url, { headers, consoleCert, timeoutMs })
   return {
-    rejectUnauthorized: true,
-    ca: [pem],
-    checkServerIdentity: (_host, cert) => cert.raw.equals(trusted)
-      ? undefined
-      : Object.assign(new Error('The UniFi console presented a certificate that does not match the pinned one.'), { code: 'ERR_TLS_CERT_PIN_MISMATCH' }),
+    status: res.status,
+    ok: res.status >= 200 && res.status < 300,
+    json: async () => JSON.parse(res.body.toString('utf8') || 'null'),
   }
-}
-
-function fingerprintOf(pem) {
-  const der = Buffer.from(pem.replace(/-----[^-]*-----/g, '').replace(/\s+/g, ''), 'base64')
-  return createHash('sha256').update(der).digest('hex').toUpperCase().replace(/..(?!$)/g, '$&:')
-}
-
-/**
- * Reads the certificate the console presents. Sends nothing - no headers, no
- * API key - and drops the socket the moment the certificate is in hand, so it
- * is safe to run against a peer that has not been trusted yet.
- */
-function readConsoleCert(host) {
-  const url = new URL(`https://${host}`)
-  return new Promise((resolve, reject) => {
-    const socket = connect({
-      // WHATWG keeps IPv6 brackets in `hostname`; the resolver needs them gone.
-      host: url.hostname.replace(/^\[(.*)\]$/, '$1'),
-      port: Number(url.port || 443),
-      rejectUnauthorized: false,
-    }, () => {
-      const raw = socket.getPeerCertificate().raw
-      socket.destroy()
-      if (!raw?.length) {
-        reject(new Error('the console presented no certificate'))
-        return
-      }
-      const pem = `-----BEGIN CERTIFICATE-----\n${raw.toString('base64').replace(/.{1,64}/g, '$&\n')}-----END CERTIFICATE-----\n`
-      resolve({
-        pem,
-        fingerprint: fingerprintOf(pem),
-      })
-    })
-    socket.setTimeout(15_000, () => socket.destroy(new Error('timed out reading the certificate')))
-    socket.on('error', reject)
-  })
-}
-
-/**
- * Minimal fetch-shaped wrapper over node:https, pinned to the console's
- * certificate.
- *
- * `fetch` is deliberately not used: it cannot be given a custom trust anchor
- * in node without an undici dispatcher, and silently ignores an `agent`
- * option - the console's self-signed cert makes that a hard blocker (the
- * same reasoning behind src/protect/http.ts). This is inlined rather than
- * imported from ../dist/ because server.js is plain JS loaded outside the TS
- * build, and the shim needed here is a handful of lines - not worth coupling
- * the UI server to build output existing/being current.
- */
-function httpsFetch(url, { headers, consoleCert } = {}) {
-  return new Promise((resolve, reject) => {
-    const req = httpsRequest(url, {
-      headers,
-      ...pinned(consoleCert),
-    }, (res) => {
-      const chunks = []
-      res.on('data', chunk => chunks.push(chunk))
-      res.on('end', () => {
-        const status = res.statusCode ?? 0
-        resolve({
-          status,
-          ok: status >= 200 && status < 300,
-          json: async () => JSON.parse(Buffer.concat(chunks).toString('utf8') || 'null'),
-        })
-      })
-      res.on('error', reject)
-    })
-    req.setTimeout(15_000, () => req.destroy(new Error('Request timed out')))
-    req.on('error', reject)
-    req.end()
-  })
 }
 
 async function get(path, payload, deps) {
@@ -172,10 +59,13 @@ async function get(path, payload, deps) {
   let response
   try {
     // Never log apiKey - it is sent only as the X-API-KEY header value.
-    response = await fetchImpl(url, {
+    const init = {
       headers: { 'X-API-KEY': apiKey },
       consoleCert,
-    })
+    }
+    if (deps?.timeoutMs !== undefined)
+      init.timeoutMs = deps.timeoutMs
+    response = await fetchImpl(url, init)
   }
   catch (error) {
     // A certificate error here means the pin rejected the peer during the
@@ -231,7 +121,7 @@ async function getList(path, payload, deps) {
 export async function consoleCertRequest(payload = {}, deps) {
   const { consoleCert } = payload
   const host = consoleHost(payload.host)
-  const read = deps?.readCert ?? readConsoleCert
+  const read = deps?.readCert ?? (target => fetchConsoleCert(target, deps?.timeoutMs ?? 15_000))
 
   let presented
   try {
@@ -263,7 +153,7 @@ export async function testConnectionRequest(payload = {}, deps) {
     version: typeof info.applicationVersion === 'string'
       ? info.applicationVersion
       : 'unknown',
-    nvrName: isRecord(nvr) && typeof nvr.name === 'string'
+    consoleName: isRecord(nvr) && typeof nvr.name === 'string'
       ? nvr.name
       : 'UniFi Protect',
   }

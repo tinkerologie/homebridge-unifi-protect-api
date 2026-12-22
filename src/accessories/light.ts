@@ -1,16 +1,35 @@
 import type { API, Logging, PlatformAccessory, Service } from 'homebridge'
-import { errorMessage } from '../protect/errors.js'
-import { writeFailure } from './write-failure.js'
+import type { BridgedAccessory } from './accessory-helpers.js'
+import {
+  bindOnSet,
+  deviceLabel,
+  isRecord,
+  record,
+  syncAccessoryInfo,
+  updateAccessoryDeviceContext,
+} from './accessory-helpers.js'
+import { WriteGrace } from './write-grace.js'
 
 /**
- * Writes a Protect Light makes back to the console. `on` maps to
- * `isLightForceEnabled` — a force-on/off override that leaves the light's
- * configured mode (motion/always/off) untouched — and `level` to the hardware
- * `ledLevel`. The platform supplies these so this module never needs the client.
+ * Protect write adapter for a Protect Light. `on` maps to `isLightForceEnabled`
+ * — leaving the light's configured mode (motion/always/off) untouched — and
+ * `level` maps to `lightDeviceSettings.ledLevel`.
  */
-export interface LightCallbacks {
-  setOn: (deviceId: string, on: boolean) => Promise<void>
-  setBrightness: (deviceId: string, level: number) => Promise<void>
+export interface LightWriteAdapter {
+  patchLight: (id: string, patch: Record<string, unknown>) => Promise<unknown>
+}
+
+export interface LightAccessoryOptions {
+  api: API
+  log: Logging
+  accessory: PlatformAccessory
+  writer: LightWriteAdapter
+  now?: () => number
+}
+
+interface LightGraceState {
+  on?: boolean
+  level?: number
 }
 
 /** Stable subtype for the light's downward Motion sensor service. */
@@ -19,16 +38,6 @@ const MOTION_SUBTYPE = 'light-motion'
 /** Protect's `ledLevel` is a 1-6 step; HomeKit Brightness is a 0-100 percent. */
 export const LED_LEVEL_MIN = 1
 export const LED_LEVEL_MAX = 6
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function record(value: unknown): Record<string, unknown> {
-  return isRecord(value)
-    ? value
-    : {}
-}
 
 /** A `ledLevel` (1-6) as the nearest HomeKit Brightness percentage. */
 export function ledLevelToPercent(level: number): number {
@@ -43,133 +52,128 @@ export function percentToLedLevel(percent: number): number {
 }
 
 /**
- * Whether an absent light field means the console reported it that way or the
+ * Whether an absent light field means the Console reported it that way or the
  * payload could not be understood.
  *
  * `lightSchema` makes both fields required, but `ProtectClient.validate` returns
- * the RAW payload when validation fails, so a Ubiquiti field rename delivers a
- * light with neither. The same floor `camera.ts` applies: act on a payload you
- * understood, never write a SerialNumber from a degraded one — a changed serial
- * makes HomeKit treat this as a different accessory.
+ * the raw payload when validation fails, so a Ubiquiti field rename delivers a
+ * light with neither. Never write SerialNumber from a degraded payload.
  */
 export function isUnderstoodLight(device: Record<string, unknown>): boolean {
   return typeof device.isLightOn === 'boolean' && isRecord(device.lightDeviceSettings)
 }
 
-/**
- * HomeKit rejects a name over 64 characters, and the name comes from the
- * console, so it is not length-bounded. Truncate rather than let HAP warn on
- * every discovery.
- */
-function deviceLabel(device: Record<string, unknown>): string {
-  const name = typeof device.name === 'string'
-    ? device.name.trim()
-    : ''
-  return name
-    ? name.slice(0, 48)
-    : 'Light'
+function applyLightOverlay(device: Record<string, unknown>, recent: LightGraceState): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...device }
+  if (recent.on !== undefined) {
+    next.isLightOn = recent.on
+    next.isLightForceEnabled = recent.on
+  }
+  if (recent.level !== undefined) {
+    next.lightDeviceSettings = {
+      ...record(device.lightDeviceSettings),
+      ledLevel: recent.level,
+    }
+  }
+  return next
 }
 
 /**
- * Builds the HomeKit services for a Protect Light: a Lightbulb (on/off plus
- * brightness) and a Motion sensor driven by its PIR. Idempotent — a later
- * discovery or a `deviceUpdate` frame re-runs it to push new state, exactly as
- * `platform.ts` does for cameras.
+ * Stateful Bridged Accessory module for a UniFi Protect Light: a Lightbulb
+ * (on/off force override plus 1-6 brightness) and a PIR MotionSensor, with
+ * optimistic context updates and ten-second Write Grace.
  */
-export function buildLightServices(
-  api: API,
-  log: Logging,
-  accessory: PlatformAccessory,
-  device: Record<string, unknown>,
-  callbacks: LightCallbacks,
-): void {
-  const { Characteristic: C, Service: S } = api.hap
-  const label = deviceLabel(device)
+export class LightAccessory implements BridgedAccessory {
+  private readonly api: API
+  private readonly log: Logging
+  private readonly accessory: PlatformAccessory
+  private readonly writer: LightWriteAdapter
+  private readonly grace: WriteGrace<LightGraceState>
+  private device: Record<string, unknown> = {}
+  private label = 'Light'
+  private bulbService?: Service
 
-  const info = accessory.getService(S.AccessoryInformation) ?? accessory.addService(S.AccessoryInformation)
-  // Only from a payload we understood — see `isUnderstoodLight`.
-  if (isUnderstoodLight(device)) {
-    info.setCharacteristic(C.Manufacturer, 'Ubiquiti')
-      .setCharacteristic(C.Model, typeof device.modelKey === 'string'
-        ? device.modelKey
-        : 'light')
-      .setCharacteristic(C.SerialNumber, typeof device.mac === 'string'
-        ? device.mac
-        : String(device.id ?? 'unknown'))
+  constructor(options: LightAccessoryOptions) {
+    this.api = options.api
+    this.log = options.log
+    this.accessory = options.accessory
+    this.writer = options.writer
+    this.grace = new WriteGrace<LightGraceState>({ now: options.now })
   }
 
-  let bulb = accessory.getServiceById(S.Lightbulb, 'light')
-  if (!bulb) {
-    // The name is written once, here — writing it on every discovery would
-    // overwrite whatever the user renamed the service to in Home.app.
-    bulb = accessory.addService(S.Lightbulb, label, 'light')
-    log.debug(`Added light service to "${label}".`)
+  sync(device: Record<string, unknown>): void {
+    const { Characteristic: C, Service: S } = this.api.hap
+    const effective = this.grace.apply(device, applyLightOverlay)
+    this.device = effective
+    updateAccessoryDeviceContext(this.accessory, effective)
+    this.label = deviceLabel(effective, 'Light')
+
+    syncAccessoryInfo(this.api, this.accessory, effective, isUnderstoodLight(effective), { defaultModel: 'light' })
+
+    let bulb = this.accessory.getServiceById(S.Lightbulb, 'light')
+    if (!bulb) {
+      // Written once at creation so user renames in Home.app survive later discoveries.
+      bulb = this.accessory.addService(S.Lightbulb, this.label, 'light')
+      this.log.debug(`Added light service to "${this.label}".`)
+    }
+    // Reflects the actual LED state, not the force-enable flag: a light turned
+    // on by motion must read on in HomeKit.
+    bulb.updateCharacteristic(C.On, effective.isLightOn === true)
+    const settings = record(effective.lightDeviceSettings)
+    if (typeof settings.ledLevel === 'number')
+      bulb.updateCharacteristic(C.Brightness, ledLevelToPercent(settings.ledLevel))
+
+    if (this.bulbService !== bulb) {
+      bindOnSet(
+        this.api,
+        this.log,
+        bulb.getCharacteristic(C.On),
+        reason => `Could not switch the light "${this.label}": ${reason}`,
+        async value => this.setOn(Boolean(value)),
+      )
+      bindOnSet(
+        this.api,
+        this.log,
+        bulb.getCharacteristic(C.Brightness),
+        reason => `Could not set the brightness on "${this.label}": ${reason}`,
+        async value => this.setBrightness(percentToLedLevel(Number(value))),
+      )
+      this.bulbService = bulb
+    }
+
+    let motion = this.accessory.getServiceById(S.MotionSensor, MOTION_SUBTYPE)
+    if (!motion) {
+      motion = this.accessory.addService(S.MotionSensor, `${this.label} Motion`, MOTION_SUBTYPE)
+      this.log.debug(`Added motion service to "${this.label}".`)
+    }
+    motion.updateCharacteristic(C.MotionDetected, effective.isPirMotionDetected === true)
   }
-  wireOnOff(api, log, bulb, device, label, callbacks)
-  wireBrightness(api, log, bulb, device, label, callbacks)
 
-  let motion = accessory.getServiceById(S.MotionSensor, MOTION_SUBTYPE)
-  if (!motion) {
-    motion = accessory.addService(S.MotionSensor, `${label} Motion`, MOTION_SUBTYPE)
-    log.debug(`Added motion service to "${label}".`)
+  dispose(): void {
+    this.grace.clear()
+    if (this.bulbService) {
+      const { Characteristic: C } = this.api.hap
+      this.bulbService.getCharacteristic(C.On).removeOnSet()
+      this.bulbService.getCharacteristic(C.Brightness).removeOnSet()
+      this.bulbService = undefined
+    }
   }
-  motion.updateCharacteristic(C.MotionDetected, device.isPirMotionDetected === true)
-}
 
-function wireOnOff(
-  api: API,
-  log: Logging,
-  service: Service,
-  device: Record<string, unknown>,
-  label: string,
-  callbacks: LightCallbacks,
-): void {
-  const { Characteristic: C } = api.hap
-  // Reflects the ACTUAL LED state, not the force-enable flag: a light on via
-  // motion should read on in HomeKit.
-  service.updateCharacteristic(C.On, device.isLightOn === true)
+  private async setOn(on: boolean): Promise<void> {
+    await this.writer.patchLight(String(this.device.id), { isLightForceEnabled: on })
+    this.grace.update(prev => ({ ...prev, on }))
+    const nextDevice = applyLightOverlay(this.device, { on })
+    this.device = nextDevice
+    updateAccessoryDeviceContext(this.accessory, nextDevice)
+  }
 
-  const characteristic = service.getCharacteristic(C.On)
-  // `removeOnSet`, not `removeAllListeners`: hap-nodejs keeps a single set
-  // handler, so an explicit clear before re-wiring is the only safe rebuild.
-  characteristic.removeOnSet()
-  characteristic.onSet(async (value) => {
-    try {
-      await callbacks.setOn(String(device.id), Boolean(value))
-    }
-    catch (error) {
-      // errorMessage, never the error object: it carries request context that
-      // util.inspect has printed the API key from before.
-      log.warn(`Could not switch the light "${label}": ${errorMessage(error)}`)
-      // Throw so HomeKit reverts the switch — a normal return tells HAP the
-      // write succeeded and it commits the value the console rejected.
-      throw writeFailure(api, characteristic)
-    }
-  })
-}
-
-function wireBrightness(
-  api: API,
-  log: Logging,
-  service: Service,
-  device: Record<string, unknown>,
-  label: string,
-  callbacks: LightCallbacks,
-): void {
-  const { Characteristic: C } = api.hap
-  const settings = record(device.lightDeviceSettings)
-  if (typeof settings.ledLevel === 'number')
-    service.updateCharacteristic(C.Brightness, ledLevelToPercent(settings.ledLevel))
-
-  const characteristic = service.getCharacteristic(C.Brightness)
-  characteristic.removeOnSet()
-  characteristic.onSet(async (value) => {
-    try {
-      await callbacks.setBrightness(String(device.id), percentToLedLevel(Number(value)))
-    }
-    catch (error) {
-      log.warn(`Could not set the brightness on "${label}": ${errorMessage(error)}`)
-      throw writeFailure(api, characteristic)
-    }
-  })
+  private async setBrightness(level: number): Promise<void> {
+    await this.writer.patchLight(String(this.device.id), {
+      lightDeviceSettings: { ledLevel: level },
+    })
+    this.grace.update(prev => ({ ...prev, level }))
+    const nextDevice = applyLightOverlay(this.device, { level })
+    this.device = nextDevice
+    updateAccessoryDeviceContext(this.accessory, nextDevice)
+  }
 }

@@ -3,29 +3,45 @@ import { closeSync, fchmodSync, fchownSync, fsyncSync, openSync, readFileSync, r
 import { basename, dirname, join } from 'node:path'
 import process from 'node:process'
 import { z } from 'zod'
+import { parseConsoleHost } from '../homebridge-ui/transport.js'
 import { PLATFORM_NAME } from './settings.js'
 
 /**
- * `auto` picks the substream from HomeKit's own resolution request (see
- * `selectQuality`), which is right for almost everyone — the named values pin a
- * substream instead.
+ * `auto` maps each modern HomeKit video Tier (`HIGH`, `MEDIUM`, `LOW`) to its
+ * matching Protect Substream (`high`, `medium`, `low`), which is right for
+ * almost everyone — the named values pin a Substream instead.
  */
 export const qualitySchema = z.enum(['auto', 'high', 'medium', 'low'])
+
+/**
+ * How a modern iOS 27 camera participates in HomeKit Secure Video (HKSV3):
+ * - `'on-demand'` (default): advertises recording services so WebRTC away-from-home
+ *   views work with zero idle ffmpeg load, starting tier streams only on demand.
+ * - `'prebuffer'`: enables the 5-second HKSV3 prebuffer (equivalent to legacy `hksv: true`).
+ * - `'off'`: sets `recording: false`, removing recording services completely (note:
+ *   Apple Home on iOS 27 refuses WebRTC away views when recording services are absent).
+ */
+export const recordingModeSchema = z.enum(['on-demand', 'prebuffer', 'off'])
+export type RecordingMode = z.infer<typeof recordingModeSchema>
+export type QualityPreference = z.infer<typeof qualitySchema>
 
 const deviceSettingsSchema = z.object({
   expose: z.boolean().optional(),
   quality: qualitySchema.optional(),
   // Off unless asked for. Australian surveillance-devices law treats audio far
   // more strictly than video and varies by state; outdoor cameras capture people
-  // who have not consented. Same reasoning as hksv defaulting off.
+  // who have not consented.
   audio: z.boolean().optional(),
+  /** Legacy boolean kept for backward compatibility: `true` maps to `'prebuffer'`, `false` to `'on-demand'`. */
   hksv: z.boolean().optional(),
+  recording: recordingModeSchema.optional(),
   smartDetect: z.array(z.string()).optional(),
   talkback: z.boolean().optional(),
   /**
-   * The Doorbell's downward package lens, as its own accessory. Off by default:
-   * it is a second accessory for one physical device, and the console serves it
-   * at 2 fps, so it should appear only when someone asks for it.
+   * The Doorbell's downward Package Lens, published natively as a secondary
+   * view-only `PACKAGE` video sensor on the single Doorbell Bridged Accessory.
+   * Off by default: the Console serves it at 2 fps and scaling it requires
+   * video encoding when viewed, so it appears only when someone asks for it.
    */
   packageCamera: z.boolean().optional(),
 })
@@ -33,15 +49,16 @@ const deviceSettingsSchema = z.object({
 const defaultsSchema = z.object({
   exposeNewDevices: z.boolean().default(true),
   quality: qualitySchema.default('auto'),
-  // Apple caps HKSV by camera COUNT, not storage: 50GB=1, 200GB=5, 2TB+=unlimited.
-  // Footage does not count against the iCloud quota. Defaulting this
-  // to true makes HomeKit silently refuse to record every camera after the first.
+  // Legacy boolean default kept for backward compatibility. When `recording` is
+  // omitted, `hksv: false` resolves to `'on-demand'` (zero idle load, WebRTC away
+  // views working) and `hksv: true` resolves to `'prebuffer'`.
   hksv: z.boolean().default(false),
+  recording: recordingModeSchema.optional(),
   /**
    * Apple caps HKSV by camera COUNT, not storage: 50GB=1, 200GB=5, 2TB+=unlimited,
    * and footage never counts against the quota. The plugin cannot see the
    * subscription, so this is the user telling us — used only to warn before they
-   * enable recording on more cameras than the tier allows.
+   * enable prebuffered recording on more cameras than the tier allows.
    */
   icloudTier: z.enum(['50gb', '200gb', '2tb']).default('200gb'),
 }).default({
@@ -49,13 +66,20 @@ const defaultsSchema = z.object({
   quality: 'auto',
   hksv: false,
   icloudTier: '200gb',
-})
+}).transform(defaults => ({
+  ...defaults,
+  recording: defaults.recording ?? (defaults.hksv ? 'prebuffer' as const : 'on-demand' as const),
+}))
 
 export const configSchema = z.object({
   platform: z.string(),
   name: z.string().default('UniFi Protect'),
   host: z.string({ error: 'host is required — the IP or hostname of your UniFi console' })
-    .min(1, 'host is required — the IP or hostname of your UniFi console'),
+    .trim()
+    .min(1, 'host is required — the IP or hostname of your UniFi console')
+    .refine(value => parseConsoleHost(value).ok, {
+      error: 'host is not a valid Console address — enter only the IP address or hostname (for example 192.168.1.1 or unifi.local), optionally with a port, and no https://, path, or slashes. Put an IPv6 address in brackets, like [fd00::1].',
+    }),
   apiKey: z.string({ error: 'apiKey is required — create one in UniFi Site Manager → Integrations' })
     .min(1, 'apiKey is required — create one in UniFi Site Manager → Integrations')
     // Sent as a header value. Anything outside printable ASCII fails there as a
@@ -70,8 +94,9 @@ export const configSchema = z.object({
    */
   consoleCert: z.string().optional(),
   /**
-   * Concurrent live views for the WHOLE host, not per camera. Left unset the
-   * plugin picks from the encoder it found: six on hardware, two on software.
+   * Maximum concurrent live-view sessions per camera (forwarded to both
+   * `streaming.maxSessions` and `webrtc.maxSessions`). Left unset, HAP-NodeJS
+   * uses its built-in per-camera session defaults.
    */
   maxStreams: z.number().int().min(1).max(16).optional(),
   /** Overrides the ffmpeg search when the usable binary is somewhere unusual. */
@@ -117,9 +142,10 @@ export type DeviceSettings = z.infer<typeof deviceSettingsSchema>
 
 export interface ResolvedDeviceSettings {
   expose: boolean
-  quality: z.infer<typeof qualitySchema>
+  quality: QualityPreference
   audio: boolean
   hksv: boolean
+  recording: RecordingMode
   smartDetect: string[]
   talkback: boolean
   packageCamera: boolean
@@ -203,6 +229,10 @@ function writeFileAtomic(path: string, data: string): void {
 /** Device overrides layered over the global defaults. */
 export function settingsFor(config: ProtectPluginConfig, deviceId: string): ResolvedDeviceSettings {
   const override = config.devices[deviceId]
+  const recording: RecordingMode = override?.recording
+    ?? (override?.hksv !== undefined
+      ? (override.hksv ? 'prebuffer' : 'on-demand')
+      : config.defaults.recording)
   return {
     expose: override?.expose ?? config.defaults.exposeNewDevices,
     quality: override?.quality ?? config.defaults.quality,
@@ -210,11 +240,12 @@ export function settingsFor(config: ProtectPluginConfig, deviceId: string): Reso
     // schema comment — one console-wide switch is exactly the wrong shape for a
     // setting whose legality depends on where the individual camera points.
     audio: override?.audio ?? false,
-    hksv: override?.hksv ?? config.defaults.hksv,
+    hksv: recording === 'prebuffer',
+    recording,
     smartDetect: override?.smartDetect ?? [],
     talkback: override?.talkback ?? false,
-    // No global default, same reasoning as audio: opt-in per camera, since it
-    // creates a second accessory and the console serves it at 2 fps.
+    // No global default, same reasoning as audio: opt-in per doorbell, since
+    // the Console serves the Package Lens at 2 fps and viewing it transcodes.
     packageCamera: override?.packageCamera ?? false,
   }
 }

@@ -1,5 +1,6 @@
 import type { IncomingMessage } from 'node:http'
 import type { ProtectLogger } from './client.js'
+import type { ConsoleTrustAnchor } from './trust.js'
 import { EventEmitter } from 'node:events'
 import WebSocket from 'ws'
 import { API_BASE_PATH } from '../settings.js'
@@ -17,6 +18,7 @@ export interface ProtectEventsMap {
   deviceUpdate: [payload: unknown]
   protectEvent: [payload: unknown]
   resyncRequired: [channel: ProtectEventChannel]
+  disconnected: [channel: ProtectEventChannel]
   authFailed: [error: ProtectAuthError]
 }
 
@@ -27,7 +29,9 @@ export interface ProtectEventsOptions {
   /** Injected in tests. Defaults to the `ws` package. */
   socketFactory?: (url: string, options: unknown) => WebSocket
   maxBackoffMs?: number
-  /** PEM of the trusted console certificate. See `consoleCert` on the class. */
+  /** Shared Console Trust anchor queried read-only before every upgrade. */
+  trust?: ConsoleTrustAnchor
+  /** Static trusted PEM shorthand for direct unit tests that do not construct a `ConsoleTrust`. */
   consoleCert?: string
 }
 
@@ -74,12 +78,11 @@ export class ProtectEvents extends EventEmitter<ProtectEventsMap> {
   private stopped = false
   private authFailed = false
   /**
-   * Trust anchor for the WebSocket upgrades. The upgrade request carries the
-   * same `X-API-KEY` header the REST calls do, so this path is pinned exactly
-   * like the REST one. Writable for the same trust-on-first-use reason as on
-   * `ProtectClient`; until it is set, `connect` refuses to dial.
+   * Read-only Console Trust anchor for WebSocket upgrades. The upgrade request
+   * carries the same `X-API-KEY` header the REST calls do, so `connect` refuses
+   * to dial until `trust.getCert()` returns a verified PEM.
    */
-  consoleCert?: string
+  private readonly trust: ConsoleTrustAnchor
 
   constructor(options: ProtectEventsOptions) {
     super()
@@ -87,7 +90,10 @@ export class ProtectEvents extends EventEmitter<ProtectEventsMap> {
     this.apiKey = options.apiKey
     this.log = options.log
     this.maxBackoffMs = options.maxBackoffMs ?? 60_000
-    this.consoleCert = options.consoleCert
+    const staticCert = options.consoleCert
+    this.trust = options.trust ?? {
+      getCert: () => staticCert,
+    }
     // `ws`, NOT node's global WebSocket. The global is the WHATWG browser API:
     // it has no `headers` option, so it cannot send X-API-KEY, and no way to
     // supply the console's certificate as a trust anchor. Verified against real
@@ -166,7 +172,8 @@ export class ProtectEvents extends EventEmitter<ProtectEventsMap> {
     // carries the API key, so it is not dialled at all until the console's
     // certificate is trusted. No reconnect is scheduled — nothing about a
     // retry would supply the missing trust anchor.
-    if (!this.consoleCert) {
+    const consoleCert = this.trust.getCert()
+    if (!consoleCert) {
       this.log.error(`Not connecting the Protect ${channel} subscription: the console's certificate has not been trusted yet.`)
       return
     }
@@ -181,7 +188,7 @@ export class ProtectEvents extends EventEmitter<ProtectEventsMap> {
       headers: { 'X-API-KEY': this.apiKey },
       // Pinned to the console's own certificate — the handshake fails before the
       // upgrade request (and the header above) is written. See pinnedTlsOptions.
-      ...pinnedTlsOptions(this.consoleCert),
+      ...pinnedTlsOptions(consoleCert),
       // `ws` has no default handshake timeout. A console that accepts the TCP
       // connection and then never answers the upgrade — a half-dead UDM, or a
       // stalled reverse proxy — leaves the socket CONNECTING forever: the
@@ -247,6 +254,8 @@ export class ProtectEvents extends EventEmitter<ProtectEventsMap> {
       state.pingTimer = undefined
       state.stableTimer = undefined
       state.socket = undefined
+      if (!this.stopped && !this.authFailed && state.connectedBefore)
+        this.emit('disconnected', channel)
       this.scheduleReconnect(channel)
     }
 

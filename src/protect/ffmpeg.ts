@@ -9,10 +9,19 @@ const execFileAsync = promisify(execFile)
 /** Candidate binaries, best-known-hardware first. */
 export const FFMPEG_CANDIDATES = ['/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg', 'ffmpeg']
 
+export type HevcEncoder = 'hevc_qsv' | 'hevc_vaapi' | 'libx265'
+export type Hwaccel = 'qsv' | 'vaapi'
+
+export interface VideoEncoderCandidate<E extends string = HevcEncoder> {
+  encoder: E
+  hwaccel?: Hwaccel
+}
+
 export interface FfmpegCapabilities {
   path: string
-  encoder: 'h264_qsv' | 'h264_vaapi' | 'libx264'
-  hwaccel?: 'qsv' | 'vaapi'
+  hevcEncoder?: HevcEncoder
+  hevcHwaccel?: Hwaccel
+  hasOpus: boolean
 }
 
 export type RunFfmpeg = (path: string, args: string[]) => Promise<string>
@@ -23,9 +32,9 @@ export const runFfmpeg: RunFfmpeg = async (path, args) => {
 }
 
 /**
- * An encoder line looks like ` V..... h264_qsv  H.264 / AVC ... `. Anchoring on
- * a word boundary matters: the same list contains `hevc_qsv` and `mjpeg_qsv`,
- * and a substring match on "qsv" would select a codec HomeKit cannot decode.
+ * An encoder line looks like ` V..... hevc_qsv  HEVC (Intel Quick Sync) ... `.
+ * Anchoring on a word boundary matters: the same list contains `h264_qsv` and
+ * `mjpeg_qsv`, and a substring match on "qsv" would select an unrelated codec.
  */
 export function hasEncoder(encoders: string, name: string): boolean {
   return new RegExp(`^\\s*\\S+\\s+${name}\\b`, 'm').test(encoders)
@@ -36,24 +45,23 @@ function hasHwaccel(hwaccels: string, name: string): boolean {
 }
 
 /**
- * Every encoder this build claims, best first, always ending in libx264.
+ * Every HEVC encoder this build claims, best first: Intel Quick Sync, then
+ * VAAPI, then software `libx265` if compiled into this build.
  *
  * A LIST and not a single pick, because claiming is not working: measured on
- * the reference console (i7-8700K / UHD 630), `/usr/bin/ffmpeg` lists h264_qsv
- * and h264_vaapi, and QSV fails outright — `Device creation failed: -1313558101`
- * — while VAAPI encodes fine. Returning only the first preference meant a failed
- * QSV trial fell straight to software on a host with a perfectly good hardware
- * encoder: ~2.5 cores per stream instead of ~0.09, and a cap of two instead of six.
- * Software is the last resort, never the second.
+ * the reference console (i7-8700K / UHD 630), `/usr/bin/ffmpeg` lists both
+ * QSV and VAAPI, and QSV fails outright (`Device creation failed: -1313558101`)
+ * while VAAPI encodes fine. Trying each hardware candidate before falling back
+ * to software ensures hardware acceleration is used whenever available.
  */
-export function encoderCandidates(hwaccels: string, encoders: string): Omit<FfmpegCapabilities, 'path'>[] {
-  const candidates: Omit<FfmpegCapabilities, 'path'>[] = []
-  if (hasHwaccel(hwaccels, 'qsv') && hasEncoder(encoders, 'h264_qsv'))
-    candidates.push({ encoder: 'h264_qsv', hwaccel: 'qsv' })
-  if (hasHwaccel(hwaccels, 'vaapi') && hasEncoder(encoders, 'h264_vaapi'))
-    candidates.push({ encoder: 'h264_vaapi', hwaccel: 'vaapi' })
-  // Always present, always last: it needs no device and cannot fail its trial.
-  candidates.push({ encoder: 'libx264' })
+export function hevcEncoderCandidates(hwaccels: string, encoders: string): VideoEncoderCandidate<HevcEncoder>[] {
+  const candidates: VideoEncoderCandidate<HevcEncoder>[] = []
+  if (hasHwaccel(hwaccels, 'qsv') && hasEncoder(encoders, 'hevc_qsv'))
+    candidates.push({ encoder: 'hevc_qsv', hwaccel: 'qsv' })
+  if (hasHwaccel(hwaccels, 'vaapi') && hasEncoder(encoders, 'hevc_vaapi'))
+    candidates.push({ encoder: 'hevc_vaapi', hwaccel: 'vaapi' })
+  if (hasEncoder(encoders, 'libx265'))
+    candidates.push({ encoder: 'libx265' })
   return candidates
 }
 
@@ -65,7 +73,7 @@ export function encoderCandidates(hwaccels: string, encoders: string): Omit<Ffmp
  * at the moment a user presses play, with no fallback. A bitrate-free trial can
  * also pass on a CQP-only driver that rejects live view's bitrate-controlled output.
  */
-export function viabilityArgs(caps: Omit<FfmpegCapabilities, 'path'>): string[] {
+export function viabilityArgs(caps: VideoEncoderCandidate<string>): string[] {
   const source = [
     '-hide_banner',
     '-f',
@@ -82,7 +90,7 @@ export function viabilityArgs(caps: Omit<FfmpegCapabilities, 'path'>): string[] 
       '-vf',
       'format=nv12,hwupload',
       '-c:v',
-      'h264_vaapi',
+      caps.encoder,
       ...output,
     ]
   }
@@ -95,7 +103,7 @@ export function viabilityArgs(caps: Omit<FfmpegCapabilities, 'path'>): string[] 
     '-vf',
     'format=nv12,hwupload=extra_hw_frames=64',
     '-c:v',
-    'h264_qsv',
+    caps.encoder,
     ...output,
   ]
 }
@@ -107,6 +115,29 @@ interface ProbeOptions {
   configuredPath?: string
 }
 
+async function selectViableEncoder<E extends string>(
+  path: string,
+  candidates: VideoEncoderCandidate<E>[],
+  run: RunFfmpeg,
+  log: ProbeOptions['log'],
+): Promise<VideoEncoderCandidate<E> | undefined> {
+  for (const candidate of candidates) {
+    if (!candidate.hwaccel)
+      return candidate
+    try {
+      await run(path, viabilityArgs(candidate))
+      return candidate
+    }
+    catch (error) {
+      // Listed but not usable — no /dev/dri in the container, no driver, or
+      // the GPU is busy. Try the next hardware encoder before giving up on
+      // hardware altogether.
+      log.debug(`ffmpeg at ${path} lists ${candidate.encoder} but cannot use it: ${errorMessage(error)}`)
+    }
+  }
+  return undefined
+}
+
 export async function probeFfmpeg(options: ProbeOptions): Promise<FfmpegCapabilities> {
   const run = options.run ?? runFfmpeg
   const paths = options.configuredPath
@@ -115,46 +146,45 @@ export async function probeFfmpeg(options: ProbeOptions): Promise<FfmpegCapabili
 
   let fallback: FfmpegCapabilities | undefined
   for (const path of paths) {
-    let candidates: Omit<FfmpegCapabilities, 'path'>[]
+    let hwaccels: string
+    let encoders: string
     try {
-      const [hwaccels, encoders] = await Promise.all([
+      [hwaccels, encoders] = await Promise.all([
         run(path, ['-hide_banner', '-hwaccels']),
         run(path, ['-hide_banner', '-encoders']),
       ])
-      candidates = encoderCandidates(hwaccels, encoders)
     }
     catch (error) {
       options.log.debug(`ffmpeg at ${path} is not usable: ${errorMessage(error)}`)
       continue
     }
 
-    // Trial each in turn and take the first that ACTUALLY encodes. libx264 is
-    // last and needs no device, so `caps` is always assigned.
-    let caps = candidates.at(-1)!
-    for (const candidate of candidates) {
-      if (candidate.encoder === 'libx264')
-        break
-      try {
-        await run(path, viabilityArgs(candidate))
-        caps = candidate
-        break
-      }
-      catch (error) {
-        // Listed but not usable — no /dev/dri in the container, no driver, or
-        // the GPU is busy. Try the next hardware encoder before giving up on
-        // hardware altogether.
-        options.log.debug(`ffmpeg at ${path} lists ${candidate.encoder} but cannot use it: ${errorMessage(error)}`)
-      }
+    const hevcCandidates = hevcEncoderCandidates(hwaccels, encoders)
+    const hasOpus = hasEncoder(encoders, 'libopus')
+
+    const hevc = await selectViableEncoder(path, hevcCandidates, run, options.log)
+
+    const resolved: FfmpegCapabilities = {
+      path,
+      ...(hevc
+        ? {
+            hevcEncoder: hevc.encoder,
+            ...(hevc.hwaccel
+              ? { hevcHwaccel: hevc.hwaccel }
+              : {}),
+          }
+        : {}),
+      hasOpus,
     }
 
-    if (caps.encoder !== 'libx264') {
-      options.log.info(`Using ffmpeg at ${path} with hardware encoding (${caps.encoder}).`)
-      return { path, ...caps }
+    if (resolved.hevcHwaccel !== undefined) {
+      options.log.info(`Using ffmpeg at ${path} with hardware encoding (${resolved.hevcEncoder}).`)
+      return resolved
     }
     // Keep looking: a later candidate may have hardware support. `/usr/local/bin`
     // precedes `/usr/bin` on PATH in the Homebridge image, and the binary it
     // shadows is the one WITHOUT Intel support.
-    fallback ??= { path, ...caps }
+    fallback ??= resolved
   }
 
   if (!fallback) {
@@ -163,26 +193,26 @@ export async function probeFfmpeg(options: ProbeOptions): Promise<FfmpegCapabili
       : 'Found no usable ffmpeg. Set ffmpegPath in the plugin settings.')
   }
 
-  // warn, not info: a silent fallback to software costs roughly 27x the CPU, and
-  // this line is the user's only signal that hardware acceleration isn't reaching
-  // the container.
-  options.log.warn(`Using ffmpeg at ${fallback.path} with software encoding (libx264). Live view will be CPU-expensive; see the README on enabling hardware transcoding.`)
+  // warn, not info: software HEVC transcoding is CPU-expensive, and this line
+  // is the user's signal that hardware acceleration isn't reaching the process.
+  if (fallback.hevcEncoder) {
+    options.log.warn(`Using ffmpeg at ${fallback.path} with software encoding (${fallback.hevcEncoder}). Live view transcoding will be CPU-expensive; see the README on enabling hardware transcoding.`)
+  }
+  else {
+    options.log.warn(`Using ffmpeg at ${fallback.path} without an HEVC encoder. Native HEVC cameras will still stream via passthrough, while H.264 cameras and scaled tiers require hevc_qsv, hevc_vaapi, or libx265.`)
+  }
   return fallback
 }
 
 /**
- * Stream URLs AND SRTP keys, in all three shapes a key actually travels in.
- * ffmpeg echoes its full command line on failure, and it echoes the offending
- * line of an SDP it cannot parse:
+ * Redacts stream URLs and any SRTP/SDP key material that ffmpeg may echo on
+ * stderr on failure:
  *
- * - `rtsps://…` — the Protect input url, carrying an auth token. Every path.
- * - `-srtp_out_params <key|salt>` — on the command line of every OUTBOUND
- *   video and audio stream (see buildFfmpegArgs). Talkback emits neither this
- *   nor `-srtp_in_params`; its key never reaches argv at all.
- * - `inline:<base64>` — the `a=crypto` line of the talkback SDP, fed on stdin
- *   precisely so the key never touches disk. This is the ONLY form the
- *   talkback path can leak, and it reaches a log through absorb() on a
- *   non-zero exit.
+ * - `rtsps://…` / `rtsp://…` — Protect input URLs carrying an auth token.
+ * - `-srtp_in_params` / `-srtp_out_params <key|salt>` — defense-in-depth if
+ *   any invocation ever echoes SRTP flags.
+ * - `inline:<base64>` — defense-in-depth if an echoed SDP `a=crypto` line
+ *   reaches stderr.
  *
  * Redaction happens BEFORE anything is logged — filtering afterwards means the
  * secret has already been formatted into a string somebody may hold a
@@ -252,22 +282,19 @@ interface FfmpegProcessOptions {
   args: string[]
   log: { warn: (m: string) => void }
   spawn?: SpawnFn
-  /** Called once when the process ends, however it ends. */
-  onExit?: () => void
+  /** Called once when the process ends, however it ends. Receives the redacted failure summary on error/non-zero exit. */
+  onExit?: (failure?: string) => void
   /**
-   * Written to the child's stdin at spawn, then closed. The talkback encoder
-   * reads an SDP this way: raw RTP carries no format metadata, so ffmpeg cannot
-   * decode an SRTP stream without one.
+   * Written to the child's stdin at spawn, then closed.
    */
   stdin?: string
   /**
-   * Whether this process counts towards `activeCount`, the host-wide transcode
-   * cap. Talkback passes false: it is a voice-only Opus transcode that only ever
-   * exists alongside a video session which has already paid for a slot, so
-   * counting it would refuse a second camera's live view the moment somebody
-   * spoke into the first one.
+   * Keeps the child's stdin open after spawn so callers can stream binary media
+   * via `writeStdin()` / `endStdin()` (used by modern talkback's Ogg Opus pipe).
+   * Attaches a no-op error listener on `child.stdin` so EPIPE on child death
+   * never crashes the Homebridge process.
    */
-  counted?: boolean
+  keepStdinOpen?: boolean
   /**
    * Consumes stdout. Recording reads fragmented MP4 from here.
    *
@@ -280,13 +307,6 @@ interface FfmpegProcessOptions {
 
 /** Spawns, tracks and kills a single ffmpeg process. */
 export class FfmpegProcess {
-  private static active = 0
-
-  /** Number of ffmpeg processes currently running, across all instances. */
-  static get activeCount(): number {
-    return FfmpegProcess.active
-  }
-
   private child?: ChildProcess
   /** Already redacted, always. Nothing unredacted is ever appended here. */
   private stderr = ''
@@ -294,15 +314,10 @@ export class FfmpegProcess {
   private pendingStderr = ''
   /** Set once a kill signal has actually been delivered; guards stop()'s re-entry. */
   private killed = false
-  /** Set once the process has actually exited; guards the active count and onExit. */
+  /** Set once the process has actually exited; guards onExit's exactly-once contract. */
   private ended = false
 
-  /** Read once, so start() and finish() can never disagree about the count. */
-  private readonly counted: boolean
-
-  constructor(private readonly options: FfmpegProcessOptions) {
-    this.counted = options.counted !== false
-  }
+  constructor(private readonly options: FfmpegProcessOptions) {}
 
   get running(): boolean {
     return this.child !== undefined && !this.ended
@@ -315,8 +330,6 @@ export class FfmpegProcess {
     const spawn = this.options.spawn ?? (nodeSpawn as SpawnFn)
     const child = spawn(this.options.path, this.options.args)
     this.child = child
-    if (this.counted)
-      FfmpegProcess.active++
 
     child.stderr?.on('data', (chunk: Buffer) => this.absorb(chunk.toString()))
 
@@ -344,6 +357,9 @@ export class FfmpegProcess {
       child.stdin?.on('error', () => {})
       child.stdin?.write(this.options.stdin)
       child.stdin?.end()
+    }
+    else if (this.options.keepStdinOpen) {
+      child.stdin?.on('error', () => {})
     }
 
     child.on('close', (code: number | null) => {
@@ -384,27 +400,48 @@ export class FfmpegProcess {
 
   /**
    * Runs exactly once however the process ends (close or error, never both):
-   * releases the active slot and notifies the caller. A failed spawn emits
-   * `error` and then `close`, and onExit's contract is exactly-once, same as
-   * the active count.
+   * notifies the caller. A failed spawn emits `error` and then `close`, and
+   * onExit's contract is exactly-once.
    */
   private finish(message: string | undefined): void {
     if (this.ended)
       return
     this.ended = true
-    if (this.counted)
-      FfmpegProcess.active--
     if (message !== undefined)
       this.options.log.warn(message)
-    this.options.onExit?.()
+    this.options.onExit?.(message)
+  }
+
+  /** Writes a binary chunk to stdin while the process is running. Returns false if unavailable. */
+  writeStdin(chunk: Buffer): boolean {
+    if (!this.running || !this.child?.stdin)
+      return false
+    try {
+      this.child.stdin.write(chunk)
+      return true
+    }
+    catch {
+      return false
+    }
+  }
+
+  /** Closes stdin cleanly while leaving process termination to exit/stop. */
+  endStdin(): void {
+    if (!this.child?.stdin)
+      return
+    try {
+      this.child.stdin.end()
+    }
+    catch {
+      // Already closed or destroyed; nothing to do.
+    }
   }
 
   /**
    * True when this process needs no further attention: it has exited, it was
    * never started, or the kill signal was actually delivered. FALSE means an
-   * orphan — kill() failed, the process is still running, and it still holds
-   * its slot in the host-wide cap. The caller must keep its handle and retry,
-   * because nothing else can.
+   * orphan — kill() failed and the process is still running. The caller must
+   * keep its handle and retry, because nothing else can.
    */
   stop(): boolean {
     if (this.ended || this.killed || !this.child)

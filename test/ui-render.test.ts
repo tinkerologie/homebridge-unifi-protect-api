@@ -1,7 +1,8 @@
-import type { FakeElement } from './config-ops.test.js'
+import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { renderBadge, renderDetail, renderDeviceList, renderTabs } from '../homebridge-ui/public/ui-render.js'
-import { makeDoc } from './config-ops.test.js'
+import { AUDIO_LABEL, cameraToggles, defaultFor, ensureConfig, HKSV_LABEL, NEEDS_RESTART, PACKAGE_LABEL, QUALITY_OPTIONS, RECORDING_OPTIONS, TALKBACK_LABEL } from '../homebridge-ui/public/config-ops.js'
+import { renderBadge, renderDetail, renderDeviceList, renderQualitySelect, renderRecordingSelect, renderTabs, renderToggle } from '../homebridge-ui/public/ui-render.js'
+import { FakeElement, makeDoc } from './support/fake-dom.js'
 
 const doc = makeDoc()
 
@@ -118,20 +119,23 @@ describe('renderTabs', () => {
   })
 
   // The parent iframe sizes itself from a mutation observer, and swapping a
-  // pane's `display` does not fire one — nothing resizes the frame unless
-  // renderTabs calls this itself after every switch.
-  it('calls homebridge.fixScrollHeight() after a tab switch', () => {
+  // pane's `display` does not fire one — renderTabs signals the caller via an
+  // injected callback instead of reaching for `globalThis.homebridge`.
+  it('invokes onLayoutChange after a tab switch without reading globalThis.homebridge', () => {
     const calls: number[] = []
-    // @ts-expect-error test-only global stub; the real homebridge object is
-    // injected by the parent iframe and is not present under vitest.
+    const globalCalls: number[] = []
+    // @ts-expect-error test-only global stub to prove renderTabs ignores globals.
     globalThis.homebridge = {
-      fixScrollHeight: () => calls.push(1),
+      fixScrollHeight: () => globalCalls.push(1),
     }
     try {
-      const { select } = renderTabs(doc, ['A', 'B']) as unknown as { select: (index: number) => void }
+      const { select } = renderTabs(doc, ['A', 'B'], {
+        onLayoutChange: () => calls.push(1),
+      }) as unknown as { select: (index: number) => void }
       const before = calls.length
       select(1)
-      expect(calls.length).toBeGreaterThan(before)
+      expect(calls.length).toBe(before + 1)
+      expect(globalCalls).toEqual([])
     }
     finally {
       // @ts-expect-error see above
@@ -273,13 +277,12 @@ describe('renderDeviceList', () => {
 })
 
 describe('renderDetail', () => {
-  it('groups controls under General / Live view / Recording / Extra accessories', () => {
+  it('groups controls under General / Live view / Recording', () => {
     const { bodies } = renderDetail(doc, DEVICES[0]!) as unknown as { bodies: Record<string, FakeElement> }
     expect(Object.keys(bodies)).toEqual([
       'General',
       'Live view',
       'Recording',
-      'Extra accessories',
     ])
   })
 
@@ -312,10 +315,10 @@ describe('renderDetail', () => {
     expect(heading.focusCount).toBe(1)
   })
 
-  // Found by driving the real UI: selecting a chime drew "Live view",
-  // "Recording" and "Extra accessories" as bordered dividers with nothing
-  // under them, because capability gating leaves those bodies empty. Same
-  // defect the device list already fixes for its group headings.
+  // Found by driving the real UI: selecting a chime drew "Live view" and
+  // "Recording" as bordered dividers with nothing under them, because
+  // capability gating leaves those bodies empty. Same defect the device list
+  // already fixes for its group headings.
   it('hides a section whose body has no controls, label and all', () => {
     const container = doc.createElement('div')
     doc.root.append(container)
@@ -332,7 +335,7 @@ describe('renderDetail', () => {
       (pane.children as FakeElement[]).find(c => c.textContent === name)
     expect(labelOf('General')!.style.display).toBe('')
     expect(bodies.General!.style.display).toBe('')
-    for (const empty of ['Live view', 'Recording', 'Extra accessories']) {
+    for (const empty of ['Live view', 'Recording']) {
       expect(labelOf(empty)!.style.display, empty).toBe('none')
       expect(bodies[empty]!.style.display, empty).toBe('none')
     }
@@ -404,7 +407,231 @@ describe('renderDetail', () => {
     expect(new Set([
       ...ids(first.bodies),
       ...ids(second.bodies),
-    ]).size).toBe(8)
+    ]).size).toBe(6)
+  })
+
+  it('invokes onLayoutChange on mount without reading globalThis.homebridge', () => {
+    const calls: number[] = []
+    const globalCalls: number[] = []
+    // @ts-expect-error test-only global stub to prove renderDetail ignores globals.
+    globalThis.homebridge = {
+      fixScrollHeight: () => globalCalls.push(1),
+    }
+    try {
+      const container = doc.createElement('div')
+      doc.root.append(container)
+      const { mount } = renderDetail(doc, DEVICES[0]!, {
+        onLayoutChange: () => calls.push(1),
+      }) as unknown as { mount: (container: FakeElement) => void }
+      expect(calls).toEqual([])
+      mount(container)
+      expect(calls).toEqual([1])
+      expect(globalCalls).toEqual([])
+    }
+    finally {
+      // @ts-expect-error see above
+      delete globalThis.homebridge
+    }
+  })
+})
+
+describe('renderQualitySelect', () => {
+  const device = { id: 'cam1' }
+
+  it('renders every option, in order, with the current value selected', () => {
+    const { wrap, select } = renderQualitySelect(doc, device, 'medium') as unknown as { wrap: FakeElement, select: FakeElement }
+
+    expect(select.tagName).toBe('SELECT')
+    const options = select.children as FakeElement[]
+    expect(options.map(o => o.value)).toEqual(QUALITY_OPTIONS.map(([value]) => value))
+    expect(options.filter(o => o.selected).map(o => o.value)).toEqual(['medium'])
+    const caption = (wrap.children as FakeElement[]).find(c => c.tagName === 'LABEL')
+    expect(caption?.attributes.for).toBe('cam1-quality')
+    expect(select.id).toBe('cam1-quality')
+    expect(wrap.textContent).toContain('640 × 360')
+  })
+
+  it('selects nothing when the stored value is unknown, rather than guessing', () => {
+    const { select } = renderQualitySelect(doc, device, 'ultra') as unknown as { select: FakeElement }
+    expect((select.children as FakeElement[]).some(o => o.selected)).toBe(false)
+  })
+
+  it('renders a console-supplied device id as an inert attribute, never as markup', () => {
+    const payload = '"><img src=x onerror=alert(1)>'
+
+    const { wrap, select } = renderQualitySelect(doc, { id: payload }, 'auto') as unknown as { wrap: FakeElement, select: FakeElement }
+
+    const caption = (wrap.children as FakeElement[]).find(c => c.tagName === 'LABEL')
+    expect(caption?.attributes.for).toBe(`${payload}-quality`)
+    expect(select.id).toBe(`${payload}-quality`)
+  })
+})
+
+describe('renderRecordingSelect', () => {
+  const device = { id: 'cam1' }
+
+  it('renders every recording mode with the current value selected and optional restart badge', () => {
+    const { wrap, select } = renderRecordingSelect(doc, device, 'on-demand', true) as unknown as { wrap: FakeElement, select: FakeElement }
+
+    expect(select.tagName).toBe('SELECT')
+    const options = select.children as FakeElement[]
+    expect(options.map(o => o.value)).toEqual(RECORDING_OPTIONS.map(([value]) => value))
+    expect(options.filter(o => o.selected).map(o => o.value)).toEqual(['on-demand'])
+    expect(select.id).toBe('cam1-recording')
+    expect(wrap.textContent).toContain('restart required')
+    expect(select.getAttribute('aria-describedby')).toBe('cam1-recording-restart')
+  })
+})
+
+describe('renderToggle', () => {
+  const payload = '<img src=x onerror=alert(1)>'
+
+  it('carries the Bootstrap switch classes on both the wrapper and the input', () => {
+    const { wrap, input } = renderToggle(makeDoc(), 'cam1-hksv', 'Some setting') as unknown as { wrap: FakeElement, input: FakeElement }
+    expect(wrap.className.split(' ')).toEqual(expect.arrayContaining(['form-check', 'form-switch']))
+    expect(input.className.split(' ')).toContain('form-check-input')
+  })
+
+  it('renders a console-supplied device name and id as inert text, never as markup', () => {
+    const { wrap, input, caption } = renderToggle(makeDoc(), `${payload}-packageCamera`, `${payload} ${PACKAGE_LABEL}`) as unknown as { wrap: FakeElement, input: FakeElement, caption: FakeElement }
+
+    expect(input.id).toBe(`${payload}-packageCamera`)
+    expect(caption.attributes.for).toBe(`${payload}-packageCamera`)
+    expect(wrap.textContent).toContain(payload)
+    expect(wrap.outerHTML).not.toContain('<img')
+  })
+
+  it('names the control with its label alone, marker and badges outside it', () => {
+    const d = makeDoc()
+    const { wrap, caption, input } = renderToggle(d, 'cam1-audio', AUDIO_LABEL, true) as unknown as {
+      wrap: FakeElement
+      caption: FakeElement
+      input: FakeElement
+    }
+    const { badge, reset } = renderBadge(d, true, () => {}) as unknown as { badge: FakeElement, reset: FakeElement }
+    wrap.append(badge, reset)
+
+    expect(caption.tagName).toBe('LABEL')
+    expect(caption.attributes.for).toBe(input.id)
+    expect(caption.textContent).toBe(AUDIO_LABEL)
+    expect(wrap.textContent).toContain('restart required')
+    expect(wrap.textContent).toContain('overridden')
+    expect(caption.children).toHaveLength(0)
+    expect(wrap.children).toContain(reset)
+    expect(wrap.className.split(' ')).toEqual(expect.arrayContaining(['form-check', 'form-switch']))
+    expect(input.className.split(' ')).toContain('form-check-input')
+    expect(caption.className.split(' ')).toContain('form-check-label')
+  })
+
+  it('reaches the control with the restart requirement through its description', () => {
+    const d = makeDoc()
+    const { wrap, caption, input } = renderToggle(d, 'cam1-talkback', TALKBACK_LABEL, true) as unknown as {
+      wrap: FakeElement
+      caption: FakeElement
+      input: FakeElement
+    }
+
+    expect(caption.textContent).toBe(TALKBACK_LABEL)
+
+    const describedBy = (input.getAttribute('aria-describedby') ?? '').split(' ').filter(Boolean)
+    expect(describedBy).not.toHaveLength(0)
+    const described = describedBy.map((id) => {
+      const target = (wrap.children.filter(child => child instanceof FakeElement) as FakeElement[]).find(child => child.id === id)
+      if (!target)
+        throw new Error(`aria-describedby points at #${id}, which is not on the control`)
+      return target.textContent
+    })
+    expect(described).toContain('restart required')
+  })
+
+  it('describes nothing when the setting takes effect immediately', () => {
+    const { input } = renderToggle(makeDoc(), 'cam1-expose', 'Some setting', false) as unknown as { input: FakeElement }
+    expect(input.getAttribute('aria-describedby')).toBeNull()
+  })
+
+  it('renders a marker only when needsRestart is true', () => {
+    const withRestart = renderToggle(makeDoc(), 'cam1-hksv', 'Some setting', true) as unknown as { wrap: FakeElement }
+    const withoutRestart = renderToggle(makeDoc(), 'cam1-expose', 'Some setting', false) as unknown as { wrap: FakeElement }
+    const defaultRestart = renderToggle(makeDoc(), 'cam1-quality', 'Some setting') as unknown as { wrap: FakeElement }
+    expect(withRestart.wrap.textContent).toContain('restart')
+    expect(withoutRestart.wrap.textContent).not.toContain('restart')
+    expect(defaultRestart.wrap.textContent).not.toContain('restart')
+  })
+
+  it('says "restart" exactly once on the rendered audio, talkback and hksv controls', () => {
+    for (const label of [AUDIO_LABEL, TALKBACK_LABEL, HKSV_LABEL]) {
+      const { wrap } = renderToggle(makeDoc(), 'cam1-x', label, true) as unknown as { wrap: FakeElement }
+      const occurrences = wrap.textContent.toLowerCase().split('restart').length - 1
+      expect(occurrences, label).toBe(1)
+    }
+  })
+
+  it('renders camera toggles including the package lens with Bootstrap switch markup', () => {
+    const doorbell = {
+      id: 'cam1',
+      type: 'camera',
+      hasMic: true,
+      hasSpeaker: true,
+      hasPackageCamera: true,
+    }
+    const d = makeDoc()
+    const rendered = cameraToggles(doorbell).map(({ key, label }) => {
+      const { wrap, input, caption } = renderToggle(d, `${doorbell.id}-${key}`, label, NEEDS_RESTART.has(key as 'audio')) as unknown as { wrap: FakeElement, input: FakeElement, caption: FakeElement }
+      input.checked = Boolean(defaultFor(ensureConfig(null), key))
+      return { key, wrap, input, caption }
+    })
+    const pkg = rendered.find(c => c.key === 'packageCamera')
+    expect(pkg).toBeDefined()
+    expect(pkg!.input.type).toBe('checkbox')
+    expect(pkg!.input.id).toBe('cam1-packageCamera')
+    expect(pkg!.caption.attributes.for).toBe('cam1-packageCamera')
+    expect(pkg!.wrap.tagName).toBe('DIV')
+    expect(pkg!.wrap.textContent).toContain(PACKAGE_LABEL)
+    expect(pkg!.wrap.textContent).toContain('restart required')
+    expect(pkg!.input.checked).toBe(false)
+    for (const key of ['packageCamera', 'audio', 'talkback']) {
+      const wrap = rendered.find(c => c.key === key)?.wrap
+      expect(wrap?.className.split(' '), key).toEqual(expect.arrayContaining(['form-check', 'form-switch']))
+    }
+  })
+})
+
+describe('settings help copy', () => {
+  it('describes Package Lens as a native second video sensor inside the single Doorbell tile', () => {
+    const html = readFileSync('homebridge-ui/public/index.html', 'utf8')
+    expect(html).toContain('<dt>Package Lens</dt>')
+    expect(html).toContain('second video sensor')
+    expect(html).toContain('Doorbell tile')
+    expect(html).toContain('view-only')
+    expect(html.toLowerCase()).not.toContain('second accessory')
+  })
+})
+
+describe('the fake DOM moves nodes, as the real one does', () => {
+  it('detaches an already-parented node on before(), not just on append()', () => {
+    const oldParent = new FakeElement('div')
+    const moved = new FakeElement('span')
+    oldParent.append(moved)
+
+    const newParent = new FakeElement('div')
+    const anchor = new FakeElement('p')
+    newParent.append(anchor)
+    anchor.before(moved)
+
+    expect(oldParent.children).toEqual([])
+    expect(newParent.children).toEqual([moved, anchor])
+    expect(moved.parent).toBe(newParent)
+  })
+
+  it('keeps the insertion point right when the moved node is an earlier sibling', () => {
+    const parent = new FakeElement('div')
+    const first = new FakeElement('span')
+    const anchor = new FakeElement('p')
+    parent.append(first, anchor)
+
+    anchor.before(first)
+
+    expect(parent.children).toEqual([first, anchor])
   })
 })
 

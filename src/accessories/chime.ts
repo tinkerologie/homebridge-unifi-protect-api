@@ -1,15 +1,31 @@
 import type { API, Logging, PlatformAccessory, Service } from 'homebridge'
+import type { BridgedAccessory } from './accessory-helpers.js'
 import { setImmediate } from 'node:timers'
 import { errorMessage } from '../protect/errors.js'
+import {
+  deviceLabel,
+  isRecord,
+  syncAccessoryInfo,
+  updateAccessoryDeviceContext,
+} from './accessory-helpers.js'
 import { writeFailure } from './write-failure.js'
+import { WriteGrace } from './write-grace.js'
 
 /**
- * The write a chime volume control makes back to the console. `volume` is the
- * 0-100 loudness applied to every doorbell this chime is paired to; the
- * platform preserves each ring's other fields (`ringtoneId`, `repeatTimes`).
+ * Protect write adapter for a Protect Chime. `ChimeAccessory` preserves every
+ * existing ring field (`cameraId`, `ringtoneId`, `repeatTimes`) and updates
+ * only `volume`.
  */
-export interface ChimeCallbacks {
-  setVolume: (deviceId: string, volume: number) => Promise<void>
+export interface ChimeWriteAdapter {
+  patchChime: (id: string, patch: Record<string, unknown>) => Promise<unknown>
+}
+
+export interface ChimeAccessoryOptions {
+  api: API
+  log: Logging
+  accessory: PlatformAccessory
+  writer: ChimeWriteAdapter
+  now?: () => number
 }
 
 /** Stable subtype for the chime's volume Lightbulb. */
@@ -18,12 +34,8 @@ const VOLUME_SUBTYPE = 'chime-volume'
 /** HomeKit has no chime accessory; a Lightbulb turns to full when switched on. */
 const FULL_VOLUME = 100
 
-// Services survive reconciliation; their onSet closures are replaced. Remember
-// the audible level here so a muted console echo cannot reset it to full volume.
-const lastAudible = new WeakMap<Service, number>()
-
 /**
- * HAP gives a set handler 9 s; a write has 7 s once it reaches the console
+ * HAP gives a set handler 9 s; a write has 7 s once it reaches the Console
  * (WRITE_POLICY in client.ts). A write that waited longer than the difference
  * behind a slow one cannot answer in time, so it fails fast instead.
  */
@@ -33,24 +45,9 @@ const QUEUED_WRITE_BUDGET_MS = 2_000
 interface PendingWrite {
   on?: boolean
   brightness?: number
-  /** One per set handler; `createdAt` is `performance.now()` when it was called. */
+  /** One per set handler; `createdAt` is `now()` when it was called. */
   waiters: { createdAt: number, resolve: () => void, reject: (error: unknown) => void }[]
 }
-
-// Keyed by service for the same reason as `lastAudible`: a rebuild replaces
-// the onSet closures, and a write already in flight must still coalesce.
-const pendingWrites = new WeakMap<Service, PendingWrite>()
-
-// Writes for one chime are sent one at a time, in order, so the console
-// always ends on the newest write. While one is in flight, every write that
-// arrives is merged into a single queued batch: only the newest intent needs
-// to reach the console.
-const inFlight = new WeakSet<Service>()
-const queuedWrite = new WeakMap<Service, PendingWrite>()
-
-// The flush of the current wiring. A rebuild replaces it, and a queued batch
-// must run through the newest one.
-const flushers = new WeakMap<Service, (batch: PendingWrite) => Promise<void>>()
 
 /** Folds a later batch into an earlier one: the later intent wins. */
 function merge(into: PendingWrite, from: PendingWrite): void {
@@ -69,8 +66,7 @@ function merge(into: PendingWrite, from: PendingWrite): void {
     into.brightness = from.brightness
   }
   else {
-    // A bare On (every batch carries On or Brightness, and Off and volume
-    // are handled above). After Off or 0 % it means "turn it back on": restore the last
+    // A bare On after Off or 0 % means "turn it back on": restore the last
     // audible level, not the queued silence. After a real volume, keep it.
     if (into.on === false || into.brightness === 0)
       delete into.brightness
@@ -79,45 +75,20 @@ function merge(into: PendingWrite, from: PendingWrite): void {
   into.waiters.push(...from.waiters)
 }
 
-async function runWrites(service: Service, batch: PendingWrite): Promise<void> {
-  inFlight.add(service)
-  try {
-    await flushers.get(service)!(batch)
-  }
-  finally {
-    inFlight.delete(service)
-  }
-  const next = queuedWrite.get(service)
-  if (next) {
-    queuedWrite.delete(service)
-    await runWrites(service, next)
-  }
+function buildRingSettings(device: Record<string, unknown>, volume: number): Record<string, unknown>[] {
+  const rings = Array.isArray(device.ringSettings)
+    ? device.ringSettings.filter(isRecord)
+    : []
+  return rings.map(ring => ({ ...ring, volume }))
 }
 
-function submitWrite(service: Service, batch: PendingWrite): void {
-  if (!inFlight.has(service)) {
-    // runWrites never rejects: each flush settles its own handlers.
-    void runWrites(service, batch)
-    return
-  }
-  const queued = queuedWrite.get(service)
-  if (queued)
-    merge(queued, batch)
-  else
-    queuedWrite.set(service, batch)
-}
-
-// The volume the tile must show: the latest console update, or the latest
-// write the console accepted after it. HAP commits the client's written value
-// AFTER a set handler resolves, so every write ends by putting this back.
-const shownVolume = new WeakMap<Service, number>()
-
-// Bumped by every console update, so a write that was in flight when one
-// arrived does not replace the newer console value.
-const consoleRevision = new WeakMap<Service, number>()
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
+function applyChimeOverlay(device: Record<string, unknown>, recent: { volume: number }): Record<string, unknown> {
+  if (!Array.isArray(device.ringSettings))
+    return device
+  const ringSettings = device.ringSettings.map(ring => (isRecord(ring)
+    ? { ...ring, volume: recent.volume }
+    : ring))
+  return { ...device, ringSettings }
 }
 
 /**
@@ -143,178 +114,214 @@ export function chimeVolume(device: Record<string, unknown>): number {
 /**
  * Whether the payload carries the ring settings this module reads. `chimeSchema`
  * makes `ringSettings` required, but `ProtectClient.validate` returns the raw
- * payload when validation fails, so a Ubiquiti field rename delivers a chime
- * without it — the same floor `camera.ts` applies before writing a SerialNumber.
+ * payload when validation fails, so never write SerialNumber from a degraded one.
  */
 export function isUnderstoodChime(device: Record<string, unknown>): boolean {
   return Array.isArray(device.ringSettings)
 }
 
 /**
- * HomeKit rejects a name over 64 characters, and the name comes from the
- * console. Truncate rather than let HAP warn on every discovery.
+ * Stateful Bridged Accessory module for a UniFi Protect chime exposed as a
+ * HomeKit Lightbulb whose brightness controls ring volume. Holds all write
+ * coalescing, serialization, last-audible memory, and ten-second Write Grace
+ * as instance state (zero module-level WeakMap/WeakSet globals).
  */
-function deviceLabel(device: Record<string, unknown>): string {
-  const name = typeof device.name === 'string'
-    ? device.name.trim()
-    : ''
-  return name
-    ? name.slice(0, 48)
-    : 'Chime'
-}
+export class ChimeAccessory implements BridgedAccessory {
+  private readonly api: API
+  private readonly log: Logging
+  private readonly accessory: PlatformAccessory
+  private readonly writer: ChimeWriteAdapter
+  private readonly now: () => number
+  private readonly grace: WriteGrace<{ volume: number }>
 
-/**
- * Exposes a Protect chime as a HomeKit Lightbulb whose brightness is the ring
- * volume. Idempotent — a later discovery or a `deviceUpdate` frame re-runs it to
- * push new state, exactly as `platform.ts` does for cameras and lights.
- */
-export function buildChimeServices(
-  api: API,
-  log: Logging,
-  accessory: PlatformAccessory,
-  device: Record<string, unknown>,
-  callbacks: ChimeCallbacks,
-): void {
-  const { Characteristic: C, Service: S } = api.hap
-  const label = deviceLabel(device)
+  private device: Record<string, unknown> = {}
+  private label = 'Chime'
+  private bulbService?: Service
+  private lastAudible?: number
+  private pendingWrite?: PendingWrite
+  private inFlight = false
+  private queuedWrite?: PendingWrite
+  private shownVolume?: number
+  private consoleRevision = 0
+  private disposed = false
 
-  const info = accessory.getService(S.AccessoryInformation) ?? accessory.addService(S.AccessoryInformation)
-  // Only from a payload we understood — see `isUnderstoodChime`.
-  if (isUnderstoodChime(device)) {
-    info.setCharacteristic(C.Manufacturer, 'Ubiquiti')
-      .setCharacteristic(C.Model, typeof device.modelKey === 'string'
-        ? device.modelKey
-        : 'chime')
-      .setCharacteristic(C.SerialNumber, typeof device.mac === 'string'
-        ? device.mac
-        : String(device.id ?? 'unknown'))
+  constructor(options: ChimeAccessoryOptions) {
+    this.api = options.api
+    this.log = options.log
+    this.accessory = options.accessory
+    this.writer = options.writer
+    this.now = options.now ?? (() => performance.now())
+    this.grace = new WriteGrace<{ volume: number }>({ now: this.now })
   }
 
-  let bulb = accessory.getServiceById(S.Lightbulb, VOLUME_SUBTYPE)
-  if (!bulb) {
-    // The name is written once, here — a rewrite on every discovery would
-    // overwrite whatever the user renamed the tile to in Home.app.
-    bulb = accessory.addService(S.Lightbulb, `${label} Volume`, VOLUME_SUBTYPE)
-    log.debug(`Added chime volume service to "${label}".`)
-  }
-  wireVolume(api, log, bulb, device, label, callbacks)
-}
+  sync(device: Record<string, unknown>): void {
+    const { Characteristic: C, Service: S } = this.api.hap
+    const effective = this.grace.apply(device, applyChimeOverlay)
+    this.device = effective
+    updateAccessoryDeviceContext(this.accessory, effective)
+    this.label = deviceLabel(effective, 'Chime')
 
-function wireVolume(
-  api: API,
-  log: Logging,
-  service: Service,
-  device: Record<string, unknown>,
-  label: string,
-  callbacks: ChimeCallbacks,
-): void {
-  const { Characteristic: C } = api.hap
-  // Positive console updates replace the remembered level; a muted echo keeps
-  // it. Reads at handler call time also survive replacement of these closures.
-  const volume = chimeVolume(device)
-  // Only a CHANGED volume is news. An unrelated device update, or a discovery
-  // that read the console before a write landed, repeats the old volume and
-  // must not make an in-flight write look superseded.
-  if (shownVolume.get(service) !== volume) {
-    consoleRevision.set(service, (consoleRevision.get(service) ?? 0) + 1)
-    shownVolume.set(service, volume)
-  }
-  if (volume > 0)
-    lastAudible.set(service, volume)
-  service.updateCharacteristic(C.On, volume > 0)
-  service.updateCharacteristic(C.Brightness, volume)
+    syncAccessoryInfo(this.api, this.accessory, effective, isUnderstoodChime(effective), { defaultModel: 'chime' })
 
-  const fail = (waiters: PendingWrite['waiters']) => {
-    // Both characteristics, because a coalesced batch may have written both.
-    writeFailure(api, service.getCharacteristic(C.On))
-    const failure = writeFailure(api, service.getCharacteristic(C.Brightness))
-    for (const waiter of waiters)
-      waiter.reject(failure)
-  }
-
-  const flush = async (batch: PendingWrite): Promise<void> => {
-    // Per change: a step that has waited too long fails on its own, and does
-    // not take a newer change merged into the same batch down with it. The
-    // target already holds the newest intent.
-    const now = performance.now()
-    const expired = batch.waiters.filter(waiter => now - waiter.createdAt > QUEUED_WRITE_BUDGET_MS)
-    if (expired.length) {
-      log.warn(`Could not change the volume on "${label}": an earlier change was still in progress.`)
-      fail(expired)
-      batch.waiters = batch.waiters.filter(waiter => !expired.includes(waiter))
-      if (!batch.waiters.length)
-        return
+    let bulb = this.accessory.getServiceById(S.Lightbulb, VOLUME_SUBTYPE)
+    if (!bulb) {
+      // Written once at creation so user renames in Home.app survive later discoveries.
+      bulb = this.accessory.addService(S.Lightbulb, `${this.label} Volume`, VOLUME_SUBTYPE)
+      this.log.debug(`Added chime volume service to "${this.label}".`)
     }
-    // Off always silences. Otherwise an explicit brightness wins; a bare On
-    // restores the last audible level so the toggle is never inert and never
-    // forgets where the volume was.
-    const target = batch.on === false
-      ? 0
-      : batch.brightness ?? lastAudible.get(service) ?? FULL_VOLUME
-    const revision = consoleRevision.get(service)
-    try {
-      await callbacks.setVolume(String(device.id), target)
-    }
-    catch (error) {
-      // errorMessage, never the error object: it carries request context that
-      // util.inspect has printed the API key from before.
-      log.warn(`Could not change the volume on "${label}": ${errorMessage(error)}`)
-      fail(batch.waiters)
-      return
-    }
-    // A console update that arrived while this write was in flight is newer
-    // than the write, so it keeps the tile and the remembered level.
-    if (consoleRevision.get(service) === revision) {
-      shownVolume.set(service, target)
-      if (target > 0)
-        lastAudible.set(service, target)
-    }
-    for (const waiter of batch.waiters)
-      waiter.resolve()
-    // Runs after HAP has committed the client's values, and always puts the
-    // newest known volume back: HAP may have just overwritten it.
-    setImmediate(() => {
-      // Always set: wireVolume records the console volume before any handler exists.
-      const shown = shownVolume.get(service)!
-      service.updateCharacteristic(C.On, shown > 0)
-      service.updateCharacteristic(C.Brightness, shown)
-    })
-  }
-  flushers.set(service, flush)
 
-  // HomeKit writes On and Brightness together when a slider is dragged on an
-  // off tile. Applied separately they raced - the On restore (last audible or
-  // 100) could land after the slider value - so both writes in one tick are
-  // folded into a single volume update that settles both handlers.
-  const write = async (change: Pick<PendingWrite, 'on' | 'brightness'>): Promise<void> => {
-    const existing = pendingWrites.get(service)
+    const volume = chimeVolume(effective)
+    // Only a CHANGED volume is news. An unrelated device update or a discovery
+    // that read the Console before a write landed repeats the old volume and
+    // must not make an in-flight write look superseded.
+    if (this.shownVolume !== volume) {
+      this.consoleRevision++
+      this.shownVolume = volume
+    }
+    if (volume > 0)
+      this.lastAudible = volume
+
+    bulb.updateCharacteristic(C.On, volume > 0)
+    bulb.updateCharacteristic(C.Brightness, volume)
+
+    if (this.bulbService !== bulb) {
+      const on = bulb.getCharacteristic(C.On)
+      on.removeOnSet()
+      on.onSet(async value => this.write({
+        on: Boolean(value),
+      }))
+
+      const brightness = bulb.getCharacteristic(C.Brightness)
+      brightness.removeOnSet()
+      brightness.onSet(async value => this.write({
+        brightness: Math.min(FULL_VOLUME, Math.max(0, Math.round(Number(value)))),
+      }))
+      this.bulbService = bulb
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true
+    this.grace.clear()
+    if (this.bulbService) {
+      const { Characteristic: C } = this.api.hap
+      this.bulbService.getCharacteristic(C.On).removeOnSet()
+      this.bulbService.getCharacteristic(C.Brightness).removeOnSet()
+      this.bulbService = undefined
+    }
+  }
+
+  /**
+   * HomeKit writes On and Brightness together when a slider is dragged on an
+   * off tile. Coalesces writes arriving in the same tick into a single Console
+   * update that settles every waiting set handler.
+   */
+  private write(change: Pick<PendingWrite, 'on' | 'brightness'>): Promise<void> {
+    const existing = this.pendingWrite
     const batch: PendingWrite = existing ?? { waiters: [] }
     if (!existing) {
-      pendingWrites.set(service, batch)
+      this.pendingWrite = batch
       setImmediate(() => {
-        pendingWrites.delete(service)
-        submitWrite(service, batch)
+        this.pendingWrite = undefined
+        this.submitWrite(batch)
       })
     }
     Object.assign(batch, change)
     return new Promise((resolve, reject) => {
       batch.waiters.push({
-        createdAt: performance.now(),
+        createdAt: this.now(),
         resolve,
         reject,
       })
     })
   }
 
-  const on = service.getCharacteristic(C.On)
-  on.removeOnSet()
-  on.onSet(async value => write({
-    on: Boolean(value),
-  }))
+  private submitWrite(batch: PendingWrite): void {
+    if (!this.inFlight) {
+      void this.runWrites(batch)
+      return
+    }
+    if (this.queuedWrite)
+      merge(this.queuedWrite, batch)
+    else
+      this.queuedWrite = batch
+  }
 
-  const brightness = service.getCharacteristic(C.Brightness)
-  brightness.removeOnSet()
-  brightness.onSet(async value => write({
-    brightness: Math.min(FULL_VOLUME, Math.max(0, Math.round(Number(value)))),
-  }))
+  private async runWrites(batch: PendingWrite): Promise<void> {
+    this.inFlight = true
+    try {
+      await this.flush(batch)
+    }
+    finally {
+      this.inFlight = false
+    }
+    const next = this.queuedWrite
+    if (next) {
+      this.queuedWrite = undefined
+      await this.runWrites(next)
+    }
+  }
+
+  private fail(waiters: PendingWrite['waiters']): void {
+    const { Characteristic: C } = this.api.hap
+    const service = this.bulbService
+    // Both characteristics, because a coalesced batch may have written both.
+    const failure = service
+      ? (writeFailure(this.api, service.getCharacteristic(C.On)), writeFailure(this.api, service.getCharacteristic(C.Brightness)))
+      : new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+    for (const waiter of waiters)
+      waiter.reject(failure)
+  }
+
+  private async flush(batch: PendingWrite): Promise<void> {
+    const { Characteristic: C } = this.api.hap
+    const now = this.now()
+    const expired = batch.waiters.filter(waiter => now - waiter.createdAt > QUEUED_WRITE_BUDGET_MS)
+    if (expired.length) {
+      this.log.warn(`Could not change the volume on "${this.label}": an earlier change was still in progress.`)
+      this.fail(expired)
+      batch.waiters = batch.waiters.filter(waiter => !expired.includes(waiter))
+      if (!batch.waiters.length)
+        return
+    }
+
+    const target = batch.on === false
+      ? 0
+      : batch.brightness ?? this.lastAudible ?? FULL_VOLUME
+    const revision = this.consoleRevision
+    const ringSettings = buildRingSettings(this.device, target)
+
+    try {
+      await this.writer.patchChime(String(this.device.id), { ringSettings })
+    }
+    catch (error) {
+      this.log.warn(`Could not change the volume on "${this.label}": ${errorMessage(error)}`)
+      this.fail(batch.waiters)
+      return
+    }
+
+    // A Console update that arrived while this write was in flight is newer
+    // than the write, so keep the Console's volume, remembered level, and cache.
+    if (this.consoleRevision === revision) {
+      this.grace.record({ volume: target })
+      const nextDevice = { ...this.device, ringSettings }
+      this.device = nextDevice
+      updateAccessoryDeviceContext(this.accessory, nextDevice)
+      this.shownVolume = target
+      if (target > 0)
+        this.lastAudible = target
+    }
+
+    for (const waiter of batch.waiters)
+      waiter.resolve()
+
+    // Runs after HAP commits the client's written values, putting the newest
+    // known volume back onto the tile.
+    setImmediate(() => {
+      if (this.disposed || !this.bulbService || this.shownVolume === undefined)
+        return
+      this.bulbService.updateCharacteristic(C.On, this.shownVolume > 0)
+      this.bulbService.updateCharacteristic(C.Brightness, this.shownVolume)
+    })
+  }
 }

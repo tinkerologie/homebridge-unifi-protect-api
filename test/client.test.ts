@@ -275,7 +275,7 @@ describe('protectClient validation degrades instead of throwing', () => {
     expect(log.warn).toHaveBeenCalledTimes(1)
   })
 
-  it('degrades when a firmware update adds a fifth quality tier to the strict RTSPS schema', async () => {
+  it('degrades when a firmware update adds a fifth Substream to the strict RTSPS schema', async () => {
     // existingRtspsStreamsSchema is one of only two strictObject schemas in the
     // whole API, so an unknown key is a hard validation failure. Stream lookup
     // must survive it.
@@ -507,5 +507,68 @@ describe('protectClient talkback conflicts', () => {
     await expect(client.createTalkbackSession('cam1')).rejects.toBeInstanceOf(ProtectConflictError)
 
     expect(http).toHaveBeenCalledTimes(1)
+  })
+  it('passes channel and highQuality query parameters on getSnapshot', async () => {
+    const jpeg = Buffer.from([0xFF, 0xD8, 0xFF, 0xD9])
+    const { client, http } = harness(async () => ({
+      status: 200,
+      headers: { 'content-type': 'image/jpeg' },
+      body: jpeg,
+    }))
+
+    const result = await client.getSnapshot('cam1', { highQuality: true, channel: 'package' })
+
+    expect(result).toEqual(jpeg)
+    expect(http.mock.calls[0]![0]).toBe('https://192.168.1.1/proxy/protect/integration/v1/cameras/cam1/snapshot?highQuality=true&channel=package')
+  })
+})
+
+describe('protectClient shared ConsoleTrust', () => {
+  it('reads the pinned certificate dynamically from an injected trust anchor with no mutable consoleCert field', async () => {
+    let cert: string | undefined
+    const http = vi.fn<HttpRequestFn>(async () => jsonResponse(fixture('meta-info')))
+    const client = new ProtectClient({
+      host: '192.168.1.1',
+      apiKey: API_KEY,
+      httpRequest: http,
+      trust: {
+        getCert: () => cert,
+      },
+      queue: { maxRetries: 0 },
+    })
+
+    expect('consoleCert' in client).toBe(false)
+
+    await client.getMetaInfo()
+    expect(http.mock.calls[0]![1]?.consoleCert).toBeUndefined()
+
+    cert = 'LEARNED-PEM'
+    await client.getMetaInfo()
+    expect(http.mock.calls[1]![1]?.consoleCert).toBe('LEARNED-PEM')
+  })
+
+  it('defaults httpRequest, handles array Retry-After headers, and skips redaction when apiKey is empty', async () => {
+    const defaultTransportClient = new ProtectClient({
+      host: '192.168.1.1',
+      apiKey: API_KEY,
+    })
+    expect(defaultTransportClient).toBeInstanceOf(ProtectClient)
+
+    const emptyKeyClient = new ProtectClient({
+      host: '192.168.1.1',
+      apiKey: '',
+      consoleCert: 'TRUSTED-PEM',
+      queue: { maxRetries: 0 },
+      httpRequest: async () => ({
+        status: 429,
+        headers: {
+          'retry-after': ['2'],
+        } as unknown as Record<string, string>,
+        body: Buffer.from('rate limited'),
+      }),
+    })
+    await expect(emptyKeyClient.getMetaInfo()).rejects.toMatchObject({
+      retryAfterMs: 2_000,
+    })
   })
 })

@@ -1,4 +1,5 @@
 import antfu from '@antfu/eslint-config'
+import parserTs from '@typescript-eslint/parser'
 
 export default antfu(
   {
@@ -20,6 +21,22 @@ export default antfu(
     languageOptions: {
       parserOptions: {
         project: ['./tsconfig.test.json'],
+        tsconfigRootDir: import.meta.dirname,
+      },
+    },
+    rules: {
+      'ts/no-deprecated': 'error',
+    },
+  },
+  {
+    // Extend the same @deprecated gate to the plain-ESM custom UI server and
+    // browser modules so Node.js and @homebridge/plugin-ui-utils deprecations
+    // cannot slip into homebridge-ui/.
+    files: ['homebridge-ui/**/*.js'],
+    languageOptions: {
+      parser: parserTs,
+      parserOptions: {
+        project: ['./tsconfig.ui.json'],
         tsconfigRootDir: import.meta.dirname,
       },
     },

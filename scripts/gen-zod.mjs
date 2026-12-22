@@ -3,7 +3,7 @@
 // OpenAPI 3.1 schemas ARE JSON Schema, so this mapping is mechanical.
 import { readFileSync, writeFileSync } from 'node:fs'
 
-const SPEC = 'spec/protect-7.4.102.openapi.json'
+const SPEC = 'spec/protect-7.4.119.openapi.json'
 const OUT = 'src/protect/schemas.ts'
 
 const spec = JSON.parse(readFileSync(SPEC, 'utf8'))
