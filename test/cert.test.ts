@@ -1,8 +1,10 @@
-import type { AddressInfo } from 'node:net'
+import type { AddressInfo, Server as NetServer } from 'node:net'
 import type { Server } from 'node:tls'
 import type { TestCert } from './support/tls.js'
+import { EventEmitter } from 'node:events'
+import { createServer as createNetServer } from 'node:net'
 import { createServer } from 'node:tls'
-import { afterEach, beforeAll, describe, expect, it } from 'vitest'
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { consoleCertRequest } from '../homebridge-ui/server.js'
 import { fetchConsoleCert, fingerprintOf } from '../src/protect/cert.js'
 import { makeSelfSigned } from './support/tls.js'
@@ -53,5 +55,33 @@ describe('reading the console certificate', () => {
     const result = await consoleCertRequest({ host: `[::1]:${port}` })
     expect(result.fingerprint).toBe(fingerprintOf(tls.cert))
     expect(result.matches).toBeNull()
+  })
+
+  it('rejects promptly if the peer closes the connection before completing the TLS handshake', async () => {
+    const tcp: NetServer = createNetServer((socket) => {
+      socket.destroy()
+    })
+    await new Promise<void>(resolve => tcp.listen(0, '127.0.0.1', resolve))
+    const port = (tcp.address() as AddressInfo).port
+    try {
+      const started = performance.now()
+      await expect(fetchConsoleCert(`127.0.0.1:${port}`, 5_000)).rejects.toThrow()
+      expect(performance.now() - started).toBeLessThan(2_000)
+    }
+    finally {
+      await new Promise<void>(resolve => tcp.close(() => resolve()))
+    }
+  })
+
+  it('rejects cleanly when the TLS socket emits close before handshake without emitting error', async () => {
+    const fakeSocket = Object.assign(new EventEmitter(), {
+      destroy: vi.fn(),
+      getPeerCertificate: () => ({}),
+    })
+    const pending = fetchConsoleCert('127.0.0.1:443', 5_000, () => {
+      queueMicrotask(() => fakeSocket.emit('close'))
+      return fakeSocket as never
+    })
+    await expect(pending).rejects.toThrow(/closed the connection before completing the TLS handshake/)
   })
 })

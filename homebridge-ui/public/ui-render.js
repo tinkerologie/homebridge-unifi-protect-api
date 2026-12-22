@@ -1,6 +1,8 @@
-// DOM construction for the tabbed shell. Pure config logic lives in
-// config-ops.js; this file only builds and wires elements - kept apart so
-// each half stays independently testable.
+// DOM construction for the tabbed shell and settings controls. Pure config
+// logic lives in config-ops.js; this file only builds and wires elements -
+// kept apart so each half stays independently testable.
+
+import { HKSV_LABEL, QUALITY_OPTIONS, RECORDING_OPTIONS } from './config-ops.js'
 
 /**
  * A tablist of real buttons, not clickable divs: screen readers announce the
@@ -16,7 +18,7 @@
  * as arrow keys - not Tab - are how a tablist's own controls are supposed to
  * move between tabs.
  */
-export function renderTabs(doc, labels) {
+export function renderTabs(doc, labels, { onLayoutChange } = {}) {
   const tablist = doc.createElement('div')
   tablist.className = 'nav nav-pills nav-fill mb-3'
   tablist.setAttribute('role', 'tablist')
@@ -81,7 +83,7 @@ export function renderTabs(doc, labels) {
     })
     // The parent sizes the iframe from a mutation observer; swapping panes with
     // display changes height without a mutation it watches.
-    globalThis.homebridge?.fixScrollHeight?.()
+    onLayoutChange?.()
   }
   select(0, { focus: false })
   return { tablist, panes, buttons, select }
@@ -191,7 +193,6 @@ const SECTIONS = [
   'General',
   'Live view',
   'Recording',
-  'Extra accessories',
 ]
 
 // Section labels need ids for `aria-labelledby`, and the ids have to be unique
@@ -217,7 +218,7 @@ let sectionSeq = 0
  * `aria-labelledby`, so a screen reader announces "Recording" when it reaches
  * the recording controls instead of reading the label as a stray line of text.
  */
-export function renderDetail(doc, device) {
+export function renderDetail(doc, device, { onLayoutChange } = {}) {
   const pane = doc.createElement('div')
   const heading = doc.createElement('h5')
   heading.tabIndex = -1
@@ -242,11 +243,11 @@ export function renderDetail(doc, device) {
   }
   const mount = (container) => {
     // A section label over nothing is the same defect the device list already
-    // fixes for its group headings: selecting a chime drew "Live view",
-    // "Recording" and "Extra accessories" as bordered dividers with no controls
-    // under them, because capability gating leaves those bodies empty. The
-    // caller fills the bodies AFTER renderDetail returns, so mount is the first
-    // moment this can be decided.
+    // fixes for its group headings: selecting a chime drew "Live view" and
+    // "Recording" as bordered dividers with no controls under them, because
+    // capability gating leaves those bodies empty. The caller fills the bodies
+    // AFTER renderDetail returns, so mount is the first moment this can be
+    // decided.
     //
     // "Empty" means no VISIBLE children, not no children: the Recording body
     // always carries the tier-warning element, which hides itself with
@@ -262,7 +263,111 @@ export function renderDetail(doc, device) {
     // document's height. The parent sizes the iframe from a mutation observer,
     // but it is watching its own side - without this the modal keeps the old
     // height and grows a scrollbar instead of the iframe growing.
-    globalThis.homebridge?.fixScrollHeight?.()
+    onLayoutChange?.()
   }
   return { pane, heading, bodies, mount }
+}
+
+/**
+ * Builds the per-camera quality selector with DOM APIs only - never
+ * `innerHTML`. `device.id` is console-supplied and therefore
+ * attacker-controlled, and it is embedded in the `id`/`for` pair here.
+ *
+ * Returns the wrapper and select separately; wiring the `change` listener is
+ * the caller's job, which keeps this function pure DOM construction.
+ */
+export function renderQualitySelect(doc, device, value) {
+  const id = `${device.id}-quality`
+  const wrap = doc.createElement('div')
+  wrap.className = 'd-flex flex-wrap align-items-center gap-2 mb-2'
+  const caption = doc.createElement('label')
+  caption.className = 'form-label mb-0'
+  caption.setAttribute('for', id)
+  caption.textContent = 'Live view quality'
+  wrap.append(caption)
+
+  const select = doc.createElement('select')
+  select.className = 'form-select w-auto'
+  select.id = id
+  for (const [optionValue, label] of QUALITY_OPTIONS) {
+    const option = doc.createElement('option')
+    option.value = optionValue
+    option.textContent = label
+    if (optionValue === value)
+      option.selected = true
+    select.append(option)
+  }
+  wrap.append(select)
+  return { wrap, select }
+}
+
+/**
+ * Builds the HKSV3 recording mode selector (`on-demand`, `prebuffer`, `off`)
+ * with DOM APIs only. Links any restart badge via `aria-describedby` so the
+ * accessible name stays the label alone.
+ */
+export function renderRecordingSelect(doc, device, value, needsRestart = false) {
+  const id = `${device.id}-recording`
+  const wrap = doc.createElement('div')
+  wrap.className = 'd-flex flex-wrap align-items-center gap-2 mb-2'
+  const caption = doc.createElement('label')
+  caption.className = 'form-label mb-0'
+  caption.setAttribute('for', id)
+  caption.textContent = HKSV_LABEL
+  wrap.append(caption)
+
+  const select = doc.createElement('select')
+  select.className = 'form-select w-auto'
+  select.id = id
+  for (const [optionValue, label] of RECORDING_OPTIONS) {
+    const option = doc.createElement('option')
+    option.value = optionValue
+    option.textContent = label
+    if (optionValue === value)
+      option.selected = true
+    select.append(option)
+  }
+  wrap.append(select)
+  if (needsRestart) {
+    const marker = doc.createElement('span')
+    marker.className = 'badge text-bg-warning ms-2'
+    marker.id = `${id}-restart`
+    marker.textContent = 'restart required'
+    wrap.append(marker)
+    select.setAttribute('aria-describedby', marker.id)
+  }
+  return { wrap, select }
+}
+
+/**
+ * Builds a Bootstrap 5 switch control with DOM APIs only - never `innerHTML`.
+ * `id` embeds `device.id` and `label` can carry console-supplied text, so both
+ * land as property assignments. The caller owns `checked`, `disabled`, and the
+ * change listener.
+ *
+ * `needsRestart` renders a sibling warning badge linked through
+ * `aria-describedby` so screen readers announce the restart requirement as the
+ * control's description without polluting its accessible name.
+ */
+export function renderToggle(doc, id, label, needsRestart = false) {
+  const wrap = doc.createElement('div')
+  wrap.className = 'form-check form-switch'
+  const input = doc.createElement('input')
+  input.className = 'form-check-input'
+  input.type = 'checkbox'
+  input.id = id
+  const caption = doc.createElement('label')
+  caption.className = 'form-check-label'
+  caption.setAttribute('for', id)
+  caption.textContent = label
+  wrap.append(input, caption)
+  if (needsRestart) {
+    const marker = doc.createElement('span')
+    marker.className = 'badge text-bg-warning ms-2'
+    marker.id = `${id}-restart`
+    marker.textContent = 'restart required'
+    wrap.append(marker)
+    input.setAttribute('aria-describedby', marker.id)
+  }
+  return { wrap, input, caption }
 }

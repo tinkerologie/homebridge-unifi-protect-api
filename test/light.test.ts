@@ -1,12 +1,13 @@
 import { readFileSync } from 'node:fs'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
-  buildLightServices,
   isUnderstoodLight,
   LED_LEVEL_MAX,
   ledLevelToPercent,
+  LightAccessory,
   percentToLedLevel,
 } from '../src/accessories/light.js'
+import { WRITE_GRACE_MS } from '../src/accessories/write-grace.js'
 import { C, FakeAccessory, FakeHapStatusError, hap, hapSet, S } from './fake-hap.js'
 
 const lights = JSON.parse(readFileSync('test/fixtures/lights.json', 'utf8'))
@@ -23,19 +24,27 @@ const log = {
 
 function setup(
   device: Record<string, unknown>,
-  overrides: { setOn?: (id: string, on: boolean) => Promise<void>, setBrightness?: (id: string, level: number) => Promise<void> } = {},
+  options: {
+    patchLight?: (id: string, patch: Record<string, unknown>) => Promise<unknown>
+    now?: () => number
+  } = {},
 ) {
-  const setOn = vi.fn(overrides.setOn ?? (async () => {}))
-  const setBrightness = vi.fn(overrides.setBrightness ?? (async () => {}))
+  const patchLight = vi.fn(options.patchLight ?? (async () => ({})))
   const accessory = new FakeAccessory()
-  const build = (next: Record<string, unknown> = device) =>
-    buildLightServices(api, log as never, accessory as never, next, { setOn, setBrightness })
-  build()
+  const lightAccessory = new LightAccessory({
+    api,
+    log: log as never,
+    accessory: accessory as never,
+    writer: { patchLight },
+    now: options.now,
+  })
+  const sync = (next: Record<string, unknown> = device) => lightAccessory.sync(next)
+  sync()
   return {
     accessory,
-    build,
-    setOn,
-    setBrightness,
+    lightAccessory,
+    sync,
+    patchLight,
   }
 }
 
@@ -50,7 +59,6 @@ describe('brightness mapping', () => {
     expect(percentToLedLevel(100)).toBe(6)
     expect(percentToLedLevel(50)).toBe(3)
     expect(percentToLedLevel(1)).toBe(1)
-    // Never below 1 or above 6, whatever HomeKit sends.
     expect(percentToLedLevel(0)).toBe(1)
     expect(percentToLedLevel(200)).toBe(6)
   })
@@ -67,7 +75,7 @@ describe('isUnderstoodLight', () => {
   })
 })
 
-describe('buildLightServices', () => {
+describe('lightAccessory', () => {
   beforeEach(() => vi.clearAllMocks())
 
   it('builds a Lightbulb, a motion sensor and accessory information', () => {
@@ -78,6 +86,15 @@ describe('buildLightServices', () => {
     expect(accessory.getServiceById(S.MotionSensor, 'light-motion')).toBeDefined()
     expect(accessory.getService(S.AccessoryInformation)?.valueOf_(C.SerialNumber)).toBe(device.mac)
     expect(accessory.getService(S.AccessoryInformation)?.valueOf_(C.Model)).toBe('light')
+  })
+
+  it('sanitizes and surrogate-safely bounds long light service names', () => {
+    const { accessory } = setup({
+      ...byName('Driveway Light'),
+      name: `${'L'.repeat(47)}💡\n\u202Eextra`,
+    })
+    expect(accessory.getServiceById(S.Lightbulb, 'light')?.displayName).toBe('L'.repeat(47))
+    expect(accessory.getServiceById(S.MotionSensor, 'light-motion')?.displayName).toBe(`${'L'.repeat(47)} Motion`)
   })
 
   it('reflects the current on, brightness and motion state', () => {
@@ -91,7 +108,6 @@ describe('buildLightServices', () => {
   })
 
   it('reads On from isLightOn, not the force-enable flag', () => {
-    // A light on via motion has isLightForceEnabled false but isLightOn true.
     const device = {
       ...byName('Driveway Light'),
       isLightOn: true,
@@ -101,37 +117,92 @@ describe('buildLightServices', () => {
     expect(accessory.getServiceById(S.Lightbulb, 'light')!.valueOf_(C.On)).toBe(true)
   })
 
-  it('is idempotent — a second build adds nothing and leaves working handlers', async () => {
-    const { accessory, build, setOn } = setup(byName('Driveway Light'))
+  it('is idempotent — a second sync adds nothing and leaves working handlers', async () => {
+    const { accessory, sync, patchLight } = setup(byName('Driveway Light'))
     const before = accessory.services.length
     const bulb = accessory.getServiceById(S.Lightbulb, 'light')!
 
-    build()
-    build()
+    sync()
+    sync()
 
     expect(accessory.services.length).toBe(before)
     expect(accessory.getServiceById(S.Lightbulb, 'light')).toBe(bulb)
     await bulb.getCharacteristic(C.On).setHandler!(true)
-    expect(setOn).toHaveBeenCalledTimes(1)
+    expect(patchLight).toHaveBeenCalledTimes(1)
   })
 
-  it('writes force-enable on an On change', async () => {
-    const { accessory, setOn } = setup(byName('Driveway Light'))
+  it('writes isLightForceEnabled and updates context optimistically on an On change', async () => {
+    const { accessory, patchLight } = setup(byName('Driveway Light'))
     await accessory.getServiceById(S.Lightbulb, 'light')!.getCharacteristic(C.On).setHandler!(true)
-    expect(setOn).toHaveBeenCalledWith('light000000000000000001', true)
+    expect(patchLight).toHaveBeenCalledWith('light000000000000000001', { isLightForceEnabled: true })
+    expect(accessory.context.device).toMatchObject({ isLightOn: true, isLightForceEnabled: true })
   })
 
-  it('writes a mapped ledLevel on a Brightness change', async () => {
-    const { accessory, setBrightness } = setup(byName('Driveway Light'))
+  it('writes a mapped ledLevel and updates context optimistically on a Brightness change', async () => {
+    const { accessory, patchLight } = setup(byName('Driveway Light'))
     await accessory.getServiceById(S.Lightbulb, 'light')!.getCharacteristic(C.Brightness).setHandler!(100)
-    expect(setBrightness).toHaveBeenCalledWith('light000000000000000001', 6)
+    expect(patchLight).toHaveBeenCalledWith('light000000000000000001', {
+      lightDeviceSettings: { ledLevel: 6 },
+    })
+    expect(accessory.context.device).toMatchObject({
+      lightDeviceSettings: { ledLevel: 6 },
+    })
+  })
+
+  it('merges On and Brightness writes inside Write Grace and yields once expired', async () => {
+    let now = 0
+    const device = byName('Driveway Light')
+    const { accessory, sync } = setup(device, {
+      now: () => now,
+    })
+    const bulb = accessory.getServiceById(S.Lightbulb, 'light')!
+
+    expect(await hapSet(bulb.getCharacteristic(C.On), true)).toBe(0)
+    now = 3_000
+    expect(await hapSet(bulb.getCharacteristic(C.Brightness), 100)).toBe(0)
+
+    // Stale Console payload inside Write Grace (window reset at t=3_000 -> active through 12_999).
+    now = 3_000 + WRITE_GRACE_MS - 1
+    sync({
+      ...device,
+      isLightOn: false,
+      lightDeviceSettings: { ...device.lightDeviceSettings, ledLevel: 1 },
+    })
+    expect(bulb.valueOf_(C.On)).toBe(true)
+    expect(bulb.valueOf_(C.Brightness)).toBe(100)
+
+    // Once Write Grace expires, Console state wins.
+    now = 3_000 + WRITE_GRACE_MS
+    sync({
+      ...device,
+      isLightOn: false,
+      lightDeviceSettings: { ...device.lightDeviceSettings, ledLevel: 1 },
+    })
+    expect(bulb.valueOf_(C.On)).toBe(false)
+    expect(bulb.valueOf_(C.Brightness)).toBe(17)
+  })
+
+  it('clears Write Grace and detaches set handlers on dispose', async () => {
+    const device = byName('Driveway Light')
+    const { accessory, lightAccessory, sync } = setup(device, {
+      now: () => 0,
+    })
+    const bulb = accessory.getServiceById(S.Lightbulb, 'light')!
+
+    await hapSet(bulb.getCharacteristic(C.On), true)
+    lightAccessory.dispose()
+
+    expect(bulb.getCharacteristic(C.On).setHandler).toBeUndefined()
+    expect(bulb.getCharacteristic(C.Brightness).setHandler).toBeUndefined()
+    sync({ ...device, isLightOn: false })
+    expect(bulb.valueOf_(C.On)).toBe(false)
   })
 
   it('reverts the switch when a write fails', async () => {
-    const setOn = vi.fn(async () => {
+    const patchLight = vi.fn(async () => {
       throw new Error('console rejected it')
     })
-    const { accessory } = setup(byName('Driveway Light'), { setOn })
+    const { accessory } = setup(byName('Driveway Light'), { patchLight })
     const handler = accessory.getServiceById(S.Lightbulb, 'light')!.getCharacteristic(C.On).setHandler!
 
     await expect(handler(true)).rejects.toBeInstanceOf(FakeHapStatusError)
@@ -140,9 +211,6 @@ describe('buildLightServices', () => {
 
   it('writes no SerialNumber from a degraded payload', () => {
     const { accessory } = setup({ id: 'light000000000000000001', name: 'Driveway Light' })
-    // The Lightbulb and motion sensor are still built optimistically, but the
-    // AccessoryInformation is left untouched so a changed serial cannot make
-    // HomeKit treat this as a different accessory.
     expect(accessory.getServiceById(S.Lightbulb, 'light')).toBeDefined()
     expect(accessory.getService(S.AccessoryInformation)?.valueOf_(C.SerialNumber)).toBeUndefined()
   })
@@ -152,8 +220,6 @@ describe('buildLightServices', () => {
   })
 })
 
-// HAP stores the status of a failed write and, with no get handler, returns it
-// on every later read: the tile shows No Response until something updates it.
 describe('a failed write', () => {
   const tick = () => new Promise(resolve => setImmediate(resolve))
   const failing = async () => {
@@ -164,7 +230,7 @@ describe('a failed write', () => {
     ['On', C.On, true],
     ['Brightness', C.Brightness, 50],
   ])('does not leave the light %s stuck on No Response', async (_name, type, value) => {
-    const { accessory } = setup(lights[0], { setOn: failing, setBrightness: failing })
+    const { accessory } = setup(lights[0], { patchLight: failing })
     const characteristic = accessory.getServiceById(S.Lightbulb, 'light')!.getCharacteristic(type)
 
     expect(await hapSet(characteristic, value)).toBe(-70402)

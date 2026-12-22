@@ -1,23 +1,10 @@
-// Ambient types for the plain-JS homebridge-ui/ files. They ship as-is (no
-// build step, no allowJs on the shipped tsconfig) — this only types the
-// exports the tests actually import.
+// Ambient types for the plain-JS homebridge-ui/ files imported by tests.
+// Uses `@homebridge/plugin-ui-utils/ui.interface` for the Homebridge UI runtime
+// rather than maintaining a parallel hand-written runtime interface.
 //
-// Two constraints shape this file:
-//  - It must stay a global script (no top-level import/export): a top-level
-//    import turns it into a module, and `declare module "..."` inside a
-//    module is treated as *augmenting* an existing module rather than
-//    declaring a new ambient one.
-//  - The module names below use a leading `*` wildcard rather than the
-//    literal relative path: TS rejects `declare module "../relative/path"`
-//    outright (TS2436, "cannot specify relative module name"). A wildcard
-//    ambient module is the supported way to type a real, resolvable file by
-//    path suffix.
+// Must remain a global script (no top-level import/export) so `declare module`
+// blocks declare ambient modules rather than module augmentations.
 
-// ONE element shape for both UI modules. There used to be a second, narrower
-// `MinimalDomElement` inside the config-ops block; because TypeScript is
-// structural, a `renderToggle` result typed by it was assignable wherever a
-// ui-render element was expected, so the narrow type bought nothing and hid
-// the mismatch. Both modules now alias this one.
 interface UiElement {
   tagName: string
   id: string
@@ -35,31 +22,21 @@ interface UiElement {
   getAttribute: (name: string) => string | null
   addEventListener: (type: 'click' | 'keydown' | 'change', handler: (event: { key?: string }) => void) => void
   focus: () => void
-  // `append` and `replaceChildren` are deliberately NOT declared, even though
-  // the UI modules call both. They take the element type in PARAMETER
-  // position, and this repo's eslint requires function properties over method
-  // shorthand (`ts/method-signature-style`), which means `strictFunctionTypes`
-  // checks them contravariantly: a fake element RICHER than this interface
-  // stops being assignable rather than starting to be. Declaring them made
-  // every `renderDetail(doc, …)` call in the tests a TS2345. Nothing reads
-  // either one THROUGH this type — the tests hold a concrete FakeElement — so
-  // declaring them bought no checking and cost 39 errors. Do not re-add them
-  // as arrow properties. Every other member below IS enforced: drop `focus`
-  // from FakeElement and `npm run lint` fails at all 39 call sites.
 }
+
 interface UiDocument {
   createElement: (tag: string) => UiElement
 }
 
 declare module '*/homebridge-ui/server.js' {
   export interface HttpDependencies {
-    fetchImpl?: (url: string, init?: { headers?: Record<string, string>, consoleCert?: string }) => Promise<Response>
+    fetchImpl?: (url: string, init?: { headers?: Record<string, string>, consoleCert?: string, timeoutMs?: number }) => Promise<Response>
     readCert?: (host: string) => Promise<{ pem: string, fingerprint: string }>
+    timeoutMs?: number
   }
   export interface ConsoleCredentials {
     host: string
     apiKey: string
-    /** PEM of the trusted console certificate. Nothing is sent without it. */
     consoleCert: string
   }
   export interface ConsoleCertResult {
@@ -74,7 +51,7 @@ declare module '*/homebridge-ui/server.js' {
   ): Promise<ConsoleCertResult>
   export interface TestConnectionResult {
     version: string
-    nvrName: string
+    consoleName: string
   }
   export interface DiscoveredDevice {
     id: string
@@ -98,11 +75,13 @@ declare module '*/homebridge-ui/server.js' {
 
 declare module '*/homebridge-ui/public/config-ops.js' {
   export type IcloudTier = '50gb' | '200gb' | '2tb'
+  export type RecordingMode = 'on-demand' | 'prebuffer' | 'off'
 
   export interface Defaults {
     exposeNewDevices: boolean
     quality: string
     hksv: boolean
+    recording: RecordingMode
     icloudTier: IcloudTier
   }
 
@@ -122,11 +101,11 @@ declare module '*/homebridge-ui/public/config-ops.js' {
   }
 
   export const DEFAULTS: Defaults
+  export const RECORDING_OPTIONS: [RecordingMode, string][]
+  export function parseRecordingMode(raw: unknown): RecordingMode
+  export function effectiveRecordingMode(config: ConfigShape, deviceId: string): RecordingMode
+  export function awayViewWarning(mode: RecordingMode): string | undefined
   export const RECORDING_LIMITS: Record<IcloudTier, number>
-  /**
-   * `Record<IcloudTier, string>`, so adding a tier without a label is a type
-   * error rather than a warning that prints the raw config key at the user.
-   */
   export const TIER_LABELS: Record<IcloudTier, string>
   export function ensureConfig(raw?: Partial<ConfigShape> | null): ConfigShape
   export function parseIcloudTier(raw: unknown): IcloudTier
@@ -141,38 +120,13 @@ declare module '*/homebridge-ui/public/config-ops.js' {
   export function parseMaxStreams(raw: unknown): number | undefined
   export function setGlobalSetting(config: ConfigShape, key: string, value: unknown): ConfigShape
 
-  export type MinimalDomElement = UiElement
-  export type MinimalDocument = UiDocument
-  export function renderDeviceHeader(
-    doc: MinimalDocument,
-    device: { name?: string, type?: string },
-  ): (MinimalDomElement | string)[]
-
   export const AUDIO_LABEL: string
   export const TALKBACK_LABEL: string
   export const HKSV_LABEL: string
   export const QUALITY_OPTIONS: [string, string][]
-  export function renderQualitySelect(
-    doc: MinimalDocument,
-    device: { id?: string },
-    value?: string,
-  ): { wrap: MinimalDomElement, select: MinimalDomElement }
-
   export const PACKAGE_LABEL: string
   export function shouldOfferPackageCamera(device: { type?: string, hasPackageCamera?: boolean }): boolean
-  export function renderToggle(
-    doc: MinimalDocument,
-    id: string,
-    label: string,
-    needsRestart?: boolean,
-  ): { wrap: MinimalDomElement, input: MinimalDomElement, caption: MinimalDomElement }
-
-  export function debounce<T extends (...args: never[]) => void>(
-    fn: T,
-    ms: number,
-  ): ((...args: Parameters<T>) => void) & { flush: () => void }
-  export const SAVE_DEBOUNCE_MS: number
-  export const NEEDS_RESTART: ReadonlySet<'audio' | 'talkback' | 'hksv'>
+  export const NEEDS_RESTART: ReadonlySet<string>
 
   export interface RecordingDevice {
     id: string
@@ -188,41 +142,53 @@ declare module '*/homebridge-ui/public/config-ops.js' {
   export function setDiscoveredDevices(config: ConfigShape, devices: unknown[]): ConfigShape
   export function cameraToggles(
     device: { type?: string, hasMic?: boolean, hasSpeaker?: boolean, hasPackageCamera?: boolean },
-  ): { key: string, label: string, section: 'Live view' | 'Recording' | 'Extra accessories' }[]
+  ): { key: string, label: string, section: 'Live view' | 'Recording' }[]
 }
 
-// index.html's behaviour, extracted so eslint and the tests can both reach it.
-// Everything it touches arrives as an argument — there is no global lookup in
-// the module — which is what makes `startUi(fakeDoc, fakeHomebridge)` a real
-// end-to-end drive of the settings page.
+declare module '*/homebridge-ui/public/config-store.js' {
+  export const SAVE_DEBOUNCE_MS: number
+
+  export type ConfigStoreRuntime = Pick<
+    import('@homebridge/plugin-ui-utils/ui.interface').IHomebridgePluginUi,
+    'updatePluginConfig' | 'savePluginConfig'
+  >
+
+  export interface ConfigStoreOptions {
+    debounceMs?: number
+    onError?: (message: string, phase: 'update' | 'save', error: unknown) => void
+  }
+
+  export interface ConfigStoreNotificationMeta {
+    rolledBack: boolean
+  }
+
+  export type ConfigShape = import('*/homebridge-ui/public/config-ops.js').ConfigShape
+
+  export interface ConfigStore {
+    get: () => ConfigShape
+    saved: () => ConfigShape
+    update: (updater: (current: ConfigShape) => ConfigShape) => Promise<boolean>
+    flush: () => void
+    subscribe: (listener: (config: ConfigShape, meta: ConfigStoreNotificationMeta) => void) => () => void
+  }
+
+  export function createConfigStore(
+    homebridge: ConfigStoreRuntime,
+    initialConfig?: Partial<ConfigShape> | null,
+    options?: ConfigStoreOptions,
+  ): ConfigStore
+}
+
 declare module '*/homebridge-ui/public/app.js' {
   export interface UiPageDocument extends UiDocument {
     getElementById: (id: string) => UiElement
     addEventListener: (type: string, handler: () => void) => void
     visibilityState: string
   }
-  /**
-   * The slice of plugin-ui-utils' runtime the page uses. It was `unknown`,
-   * which type-checked every fake — including one missing `toast` entirely, or
-   * with `request` taking the wrong arguments — and the test beside it claimed
-   * "the fakes satisfy the shapes the .d.ts declares" on the strength of that.
-   * `toast` is declared as METHODS, matching the real object: both are
-   * implemented as `this._postMessage(...)`, and detaching one is the outage
-   * this whole harness exists to catch.
-   */
-  export interface HomebridgeRuntime {
-    toast: {
-      success: (text: string) => void
-      error: (text: string) => void
-    }
-    getPluginConfig: () => Promise<Record<string, unknown>[]>
-    updatePluginConfig: (config: [Record<string, unknown>]) => Promise<void>
-    savePluginConfig: () => Promise<void>
-    request: (path: string, payload: Record<string, unknown>) => Promise<unknown>
-  }
+
   export function startUi(
     doc: UiPageDocument,
-    homebridge: HomebridgeRuntime,
+    homebridge: import('@homebridge/plugin-ui-utils/ui.interface').IHomebridgePluginUi,
     win?: { addEventListener: (type: string, handler: () => void) => void },
   ): Promise<void>
 }
@@ -230,9 +196,11 @@ declare module '*/homebridge-ui/public/app.js' {
 declare module '*/homebridge-ui/public/ui-render.js' {
   export type MinimalDomElement = UiElement
   export type MinimalDocument = UiDocument
+
   export function renderTabs(
     doc: MinimalDocument,
     labels: string[],
+    options?: { onLayoutChange?: () => void },
   ): {
     tablist: MinimalDomElement
     panes: MinimalDomElement[]
@@ -258,10 +226,11 @@ declare module '*/homebridge-ui/public/ui-render.js' {
   export function renderDetail(
     doc: MinimalDocument,
     device: { name: string },
+    options?: { onLayoutChange?: () => void },
   ): {
     pane: MinimalDomElement
     heading: MinimalDomElement
-    bodies: Record<'General' | 'Live view' | 'Recording' | 'Extra accessories', MinimalDomElement>
+    bodies: Record<'General' | 'Live view' | 'Recording', MinimalDomElement>
     mount: (container: MinimalDomElement) => void
   }
 
@@ -271,4 +240,24 @@ declare module '*/homebridge-ui/public/ui-render.js' {
     onReset: () => void,
     label?: string,
   ): { badge: MinimalDomElement, reset: MinimalDomElement | undefined }
+
+  export function renderQualitySelect(
+    doc: MinimalDocument,
+    device: { id?: string },
+    value?: string,
+  ): { wrap: MinimalDomElement, select: MinimalDomElement }
+
+  export function renderRecordingSelect(
+    doc: MinimalDocument,
+    device: { id?: string },
+    value?: string,
+    needsRestart?: boolean,
+  ): { wrap: MinimalDomElement, select: MinimalDomElement }
+
+  export function renderToggle(
+    doc: MinimalDocument,
+    id: string,
+    label: string,
+    needsRestart?: boolean,
+  ): { wrap: MinimalDomElement, input: MinimalDomElement, caption: MinimalDomElement }
 }

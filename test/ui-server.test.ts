@@ -1,4 +1,7 @@
-import { describe, expect, it, vi } from 'vitest'
+import type { Server } from 'node:https'
+import type { AddressInfo } from 'node:net'
+import { createServer } from 'node:https'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { consoleCertRequest, discoverRequest, testConnectionRequest } from '../homebridge-ui/server.js'
 import { fingerprintOf } from '../src/protect/cert.js'
 import { makeSelfSigned } from './support/tls.js'
@@ -18,7 +21,7 @@ const CERT_B = makeSelfSigned('console-b').cert
 const creds = { host: '10.0.0.1', apiKey: 'k', consoleCert: CERT_A }
 
 describe('testConnectionRequest', () => {
-  it('returns the protect version and nvr name', async () => {
+  it('returns the protect version and console name', async () => {
     const fetchImpl = vi.fn(async (url: string) =>
       url.endsWith('/meta/info')
         ? ok({ applicationVersion: '7.2.105' })
@@ -26,7 +29,7 @@ describe('testConnectionRequest', () => {
 
     const result = await testConnectionRequest(creds, { fetchImpl })
 
-    expect(result).toEqual({ version: '7.2.105', nvrName: 'UDM-Pro' })
+    expect(result).toEqual({ version: '7.2.105', consoleName: 'UDM-Pro' })
   })
 
   it('pins every request to the trusted certificate', async () => {
@@ -305,5 +308,87 @@ describe('response shape guards', () => {
       : []))
     const result = await discoverRequest(creds, { fetchImpl: fetchImpl as never })
     expect(result.devices.map(d => d.id)).toEqual(['l1'])
+  })
+})
+
+describe('server TLS transport against a local loopback Console stand-in', () => {
+  let server: Server | undefined
+
+  afterEach(async () => {
+    if (!server)
+      return
+    const closing = server
+    server = undefined
+    await new Promise<void>(resolve => closing.close(() => resolve()))
+  })
+
+  async function serve(
+    tls: ReturnType<typeof makeSelfSigned>,
+    handler: Parameters<typeof createServer>[1],
+  ) {
+    const seen: { path?: string, apiKey?: string | string[] }[] = []
+    server = createServer(tls, (req, res) => {
+      seen.push({ path: req.url, apiKey: req.headers['x-api-key'] })
+      handler?.(req, res)
+    })
+    await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    return { host: `127.0.0.1:${port}`, seen }
+  }
+
+  it('enforces an absolute request deadline even when the Console trickles bytes', async () => {
+    const tls = makeSelfSigned('unifi.local')
+    let trickle: ReturnType<typeof setInterval> | undefined
+    const peer = await serve(tls, (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      trickle = setInterval(() => res.write(' '), 20)
+      res.on('close', () => clearInterval(trickle))
+    })
+
+    const started = performance.now()
+    try {
+      await expect(
+        testConnectionRequest(
+          { host: peer.host, apiKey: 'secret-key', consoleCert: tls.cert },
+          { timeoutMs: 150 },
+        ),
+      ).rejects.toThrow(/could not reach/i)
+      expect(performance.now() - started).toBeLessThan(1_000)
+    }
+    finally {
+      clearInterval(trickle)
+    }
+  })
+
+  it('refuses an impostor certificate before sending the API key', async () => {
+    const trusted = makeSelfSigned('unifi.local')
+    const impostor = makeSelfSigned('unifi.local')
+    const peer = await serve(impostor, (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ applicationVersion: '7.4.119' }))
+    })
+
+    await expect(
+      testConnectionRequest({ host: peer.host, apiKey: 'secret-key', consoleCert: trusted.cert }),
+    ).rejects.toThrow(/certificate this plugin does not trust/i)
+    expect(peer.seen).toEqual([])
+  })
+
+  it('connects over pinned TLS when the presented certificate matches', async () => {
+    const tls = makeSelfSigned('unifi.local')
+    const peer = await serve(tls, (req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      if (req.url?.endsWith('/meta/info'))
+        res.end(JSON.stringify({ applicationVersion: '7.4.119' }))
+      else
+        res.end(JSON.stringify({ name: 'UDM-SE' }))
+    })
+
+    const cert = await consoleCertRequest({ host: peer.host })
+    expect(cert.matches).toBeNull()
+
+    const info = await testConnectionRequest({ host: peer.host, apiKey: 'secret-key', consoleCert: cert.pem })
+    expect(info).toEqual({ version: '7.4.119', consoleName: 'UDM-SE' })
+    expect(peer.seen.map(r => r.apiKey)).toEqual(['secret-key', 'secret-key'])
   })
 })

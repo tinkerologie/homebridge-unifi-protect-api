@@ -4,57 +4,37 @@ import { EventEmitter } from 'node:events'
 import { readFileSync } from 'node:fs'
 import { inspect } from 'node:util'
 import { describe, expect, it, vi } from 'vitest'
-import { encoderCandidates, FfmpegProcess, probeFfmpeg, redactStreamUrls, splitOnLastToken } from '../src/protect/ffmpeg.js'
+import { FfmpegProcess, hevcEncoderCandidates, probeFfmpeg, redactStreamUrls, splitOnLastToken } from '../src/protect/ffmpeg.js'
 
 const fixture = (n: string) => JSON.parse(readFileSync(`test/fixtures/ffmpeg/${n}.json`, 'utf8'))
 
-describe('encoderCandidates', () => {
-  // The real hardware build lists BOTH. Offering only the first preference is
-  // what sent the reference console to software when its QSV trial failed.
-  it('offers every encoder the real hardware build claims, best first, software last', () => {
+describe('hevcEncoderCandidates', () => {
+  it('offers every HEVC encoder the real hardware build claims, QSV then VAAPI then libx265', () => {
     const { hwaccels, encoders } = fixture('hardware')
-    expect(encoderCandidates(hwaccels, encoders)).toEqual([
-      { encoder: 'h264_qsv', hwaccel: 'qsv' },
-      { encoder: 'h264_vaapi', hwaccel: 'vaapi' },
-      { encoder: 'libx264' },
+    expect(hevcEncoderCandidates(hwaccels, encoders)).toEqual([
+      { encoder: 'hevc_qsv', hwaccel: 'qsv' },
+      { encoder: 'hevc_vaapi', hwaccel: 'vaapi' },
+      { encoder: 'libx265' },
     ])
   })
 
-  it('offers libx264 alone on the real software-only build', () => {
+  it('offers libx265 alone on the real software-only build', () => {
     const { hwaccels, encoders } = fixture('software')
-    expect(encoderCandidates(hwaccels, encoders)).toEqual([
-      { encoder: 'libx264' },
+    expect(hevcEncoderCandidates(hwaccels, encoders)).toEqual([
+      { encoder: 'libx265' },
     ])
   })
 
-  it('drops qsv when the build cannot do it at all', () => {
-    const { encoders } = fixture('hardware')
-    expect(encoderCandidates('vaapi\ndrm\n', encoders)).toEqual([
-      { encoder: 'h264_vaapi', hwaccel: 'vaapi' },
-      { encoder: 'libx264' },
-    ])
+  it('returns an empty list when neither hardware HEVC nor libx265 is compiled in', () => {
+    expect(hevcEncoderCandidates('vaapi\n', ' V....D libx264 libx264 H.264\n')).toEqual([])
   })
 
-  // The fixture must be able to DEFEAT the mutation its comment names: a plain
-  // `encoders.includes('h264_qsv')` has to pass on this string while the real
-  // anchored match fails. So `h264_qsv` appears here in a description column,
-  // exactly as ffmpeg prints alternatives, and nowhere in an encoder column.
-  it('does not mistake an h264_qsv mentioned in a description for an h264_qsv encoder', () => {
-    const encoders = ' V..... hevc_qsv HEVC (Intel Quick Sync) (alternatives: h264_qsv)\n V....D libx264 libx264 H.264\n'
-    expect(encoders).toContain('h264_qsv')
-    expect(encoderCandidates('qsv\n', encoders)).toEqual([
-      { encoder: 'libx264' },
-    ])
-  })
-
-  // Synthetic: none of the real fixtures contain an encoder name that is a
-  // *prefix* of a longer one, so the tests above pass even without the `\b`
-  // boundary in hasEncoder. This one exercises that boundary directly.
-  it('does not mistake h264_qsv_backup for h264_qsv (synthetic)', () => {
-    expect(encoderCandidates('qsv\n', ' V..... h264_qsv_backup Some experimental variant\n V....D libx264 libx264 H.264\n'))
-      .toEqual([
-        { encoder: 'libx264' },
-      ])
+  it('does not mistake an hevc_qsv mention in a description or prefix for an hevc_qsv encoder', () => {
+    const encoders = [
+      ' V..... h264_qsv H.264 (alternatives: hevc_qsv)',
+      ' V..... hevc_qsv_experimental Experimental HEVC',
+    ].join('\n')
+    expect(hevcEncoderCandidates('qsv\n', encoders)).toEqual([])
   })
 })
 
@@ -82,7 +62,15 @@ describe('probeFfmpeg', () => {
       run,
       candidates: ['/usr/local/bin/ffmpeg', '/usr/bin/ffmpeg'],
     })
-    expect(caps).toEqual({ path: '/usr/bin/ffmpeg', encoder: 'h264_qsv', hwaccel: 'qsv' })
+    expect(caps).toEqual({
+      path: '/usr/bin/ffmpeg',
+      hevcEncoder: 'hevc_qsv',
+      hevcHwaccel: 'qsv',
+      hasOpus: true,
+    })
+    // Single pass per binary: `-encoders` is never run more than once per path, and H.264 is never trialled.
+    expect(run.mock.calls.filter(([p, args]) => p === '/usr/bin/ffmpeg' && args.includes('-encoders'))).toHaveLength(1)
+    expect(run.mock.calls.filter(([, args]) => args.includes('h264_qsv') || args.includes('h264_vaapi'))).toHaveLength(0)
   })
 
   it('honours a configured path without probing others', async () => {
@@ -115,27 +103,19 @@ describe('probeFfmpeg', () => {
       run,
       candidates: ['/missing', '/usr/local/bin/ffmpeg'],
     })
-    expect(caps).toEqual({ path: '/usr/local/bin/ffmpeg', encoder: 'libx264' })
+    expect(caps).toEqual({
+      path: '/usr/local/bin/ffmpeg',
+      hevcEncoder: 'libx265',
+      hasOpus: true,
+    })
   })
 
-  /**
-   * The reference console, measured 2026-08-01 (i7-8700K / UHD 630, i915,
-   * /dev/dri/renderD128 present). `/usr/bin/ffmpeg` LISTS both encoders, but:
-   *
-   *   QSV   -> Device creation failed: -1313558101
-   *            Failed to set value 'qsv=hw' for option 'init_hw_device'
-   *   VAAPI -> encodes 3 frames, exits clean
-   *
-   * QSV wins the preference order, so demoting straight to software on its
-   * failure put this exact host on libx264: ~2.5 cores per stream instead of
-   * ~0.09, and a concurrency cap of two instead of six.
-   */
   it('falls through to vaapi when the qsv trial fails, rather than demoting to software', async () => {
     const hw = fixture('hardware')
     const run = vi.fn(async (_path: string, args: string[]) => {
-      if (args.includes('h264_qsv'))
+      if (args.includes('hevc_qsv'))
         throw new Error('Device creation failed: -1313558101')
-      if (args.includes('h264_vaapi'))
+      if (args.includes('hevc_vaapi'))
         return ''
       return args.includes('-hwaccels')
         ? hw.hwaccels
@@ -146,10 +126,61 @@ describe('probeFfmpeg', () => {
       run,
       candidates: ['/usr/bin/ffmpeg'],
     })
-    expect(caps).toEqual({ path: '/usr/bin/ffmpeg', encoder: 'h264_vaapi', hwaccel: 'vaapi' })
+    expect(caps).toEqual({
+      path: '/usr/bin/ffmpeg',
+      hevcEncoder: 'hevc_vaapi',
+      hevcHwaccel: 'vaapi',
+      hasOpus: true,
+    })
   })
 
-  it('demotes to software only when every listed hardware encoder fails its trial', async () => {
+  it('falls back to libx265 and logs software warning when HEVC hardware trials fail', async () => {
+    log.warn.mockClear()
+    const hw = fixture('hardware')
+    const run = vi.fn(async (_path: string, args: string[]) => {
+      if (args.includes('hevc_qsv') || args.includes('hevc_vaapi'))
+        throw new Error('HEVC hardware encode unsupported')
+      if (args.includes('-hwaccels'))
+        return hw.hwaccels
+      if (args.includes('-encoders'))
+        return hw.encoders
+      return ''
+    })
+    const caps = await probeFfmpeg({
+      log,
+      run,
+      candidates: ['/usr/bin/ffmpeg'],
+    })
+    expect(caps).toEqual({
+      path: '/usr/bin/ffmpeg',
+      hevcEncoder: 'libx265',
+      hasOpus: true,
+    })
+    expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('software encoding (libx265)'))
+  })
+
+  it('omits hevcEncoder when no hardware HEVC works and libx265 is unavailable', async () => {
+    log.warn.mockClear()
+    const run = vi.fn(async (_path: string, args: string[]) => {
+      if (args.includes('-hwaccels'))
+        return ''
+      if (args.includes('-encoders'))
+        return ' V....D libx264 libx264 H.264\n'
+      return ''
+    })
+    const caps = await probeFfmpeg({
+      log,
+      run,
+      candidates: ['/usr/bin/ffmpeg'],
+    })
+    expect(caps).toEqual({
+      path: '/usr/bin/ffmpeg',
+      hasOpus: false,
+    })
+    expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('without an HEVC encoder'))
+  })
+
+  it('demotes to software only when every listed hardware HEVC encoder fails its trial', async () => {
     const hw = fixture('hardware')
     const run = vi.fn(async (_path: string, args: string[]) => {
       if (args.includes('-c:v'))
@@ -163,10 +194,13 @@ describe('probeFfmpeg', () => {
       run,
       candidates: ['/usr/bin/ffmpeg'],
     })
-    expect(caps).toEqual({ path: '/usr/bin/ffmpeg', encoder: 'libx264' })
-    // Both were tried, not just the first.
-    expect(run.mock.calls.filter(([, args]) => args.includes('h264_qsv'))).toHaveLength(1)
-    expect(run.mock.calls.filter(([, args]) => args.includes('h264_vaapi'))).toHaveLength(1)
+    expect(caps).toEqual({
+      path: '/usr/bin/ffmpeg',
+      hevcEncoder: 'libx265',
+      hasOpus: true,
+    })
+    expect(run.mock.calls.filter(([, args]) => args.includes('hevc_qsv'))).toHaveLength(1)
+    expect(run.mock.calls.filter(([, args]) => args.includes('hevc_vaapi'))).toHaveLength(1)
   })
 
   it.each(['qsv', 'vaapi'] as const)('rejects a %s driver that only accepts bitrate-free encoding', async (hwaccel) => {
@@ -187,14 +221,15 @@ describe('probeFfmpeg', () => {
       candidates: ['/usr/bin/ffmpeg'],
     })
 
-    expect(caps.encoder).toBe('libx264')
+    expect(caps.hevcEncoder).toBe('libx265')
+    expect(caps.hevcHwaccel).toBeUndefined()
     expect(run).toHaveBeenCalledWith(
       '/usr/bin/ffmpeg',
       expect.arrayContaining([
         '-i',
         'nullsrc=s=1280x720:r=30:d=0.1',
         '-c:v',
-        `h264_${hwaccel}`,
+        `hevc_${hwaccel}`,
         '-b:v',
         '600k',
       ]),
@@ -208,7 +243,7 @@ describe('probeFfmpeg', () => {
         return hw.hwaccels
       if (args.includes('-encoders'))
         return hw.encoders
-      if (args.includes('h264_qsv') && args.includes('-b:v'))
+      if (args.includes('hevc_qsv') && args.includes('-b:v'))
         throw new Error('Requested bitrate control is unavailable')
       return ''
     })
@@ -221,13 +256,14 @@ describe('probeFfmpeg', () => {
 
     expect(caps).toEqual({
       path: '/usr/bin/ffmpeg',
-      encoder: 'h264_vaapi',
-      hwaccel: 'vaapi',
+      hevcEncoder: 'hevc_vaapi',
+      hevcHwaccel: 'vaapi',
+      hasOpus: true,
     })
     expect(run.mock.calls.filter(([, args]) => args.includes('-b:v'))).toHaveLength(2)
   })
 
-  it('stops at the first encoder that works, without trialling the rest', async () => {
+  it('stops at the first HEVC hardware encoder that works, without trialling the rest', async () => {
     const hw = fixture('hardware')
     const run = vi.fn(async (_path: string, args: string[]) =>
       args.includes('-hwaccels')
@@ -238,8 +274,38 @@ describe('probeFfmpeg', () => {
       run,
       candidates: ['/usr/bin/ffmpeg'],
     })
-    expect(caps.encoder).toBe('h264_qsv')
-    expect(run.mock.calls.filter(([, args]) => args.includes('h264_vaapi'))).toHaveLength(0)
+    expect(caps.hevcEncoder).toBe('hevc_qsv')
+    expect(run.mock.calls.filter(([, args]) => args.includes('hevc_vaapi'))).toHaveLength(0)
+  })
+
+  it('continues past a software-only candidate to find a later candidate with hardware HEVC', async () => {
+    const hw = fixture('hardware')
+    const sw = fixture('software')
+    const run = vi.fn(async (path: string, args: string[]) => {
+      if (path === '/sw/ffmpeg') {
+        return args.includes('-hwaccels')
+          ? sw.hwaccels
+          : sw.encoders
+      }
+      if (args.includes('hevc_qsv'))
+        throw new Error('unsupported')
+      if (args.includes('hevc_vaapi'))
+        return ''
+      return args.includes('-hwaccels')
+        ? hw.hwaccels
+        : hw.encoders
+    })
+    const caps = await probeFfmpeg({
+      log,
+      run,
+      candidates: ['/sw/ffmpeg', '/hw/ffmpeg'],
+    })
+    expect(caps).toEqual({
+      path: '/hw/ffmpeg',
+      hevcEncoder: 'hevc_vaapi',
+      hevcHwaccel: 'vaapi',
+      hasOpus: true,
+    })
   })
 
   it('throws when no candidate runs at all', async () => {
@@ -702,7 +768,6 @@ describe('ffmpegProcess', () => {
   })
 
   it('calls onExit exactly once when a failed spawn emits error then close', () => {
-    const before = FfmpegProcess.activeCount
     const onExit = vi.fn()
     const { proc, spawn } = fakeSpawn()
     const p = new FfmpegProcess({
@@ -716,36 +781,11 @@ describe('ffmpegProcess', () => {
     proc.emit('error', new Error('ENOENT'))
     proc.emit('close', null)
     expect(onExit).toHaveBeenCalledTimes(1)
-    expect(FfmpegProcess.activeCount).toBe(before)
+    expect(p.running).toBe(false)
   })
 
-  it('activeCount reflects running processes and returns to zero after teardown', () => {
-    const before = FfmpegProcess.activeCount
-    const { proc: proc1, spawn: spawn1 } = fakeSpawn()
-    const { proc: proc2, spawn: spawn2 } = fakeSpawn()
-    const p1 = new FfmpegProcess({
-      path: '/usr/bin/ffmpeg',
-      args: [],
-      log,
-      spawn: spawn1,
-    })
-    const p2 = new FfmpegProcess({
-      path: '/usr/bin/ffmpeg',
-      args: [],
-      log,
-      spawn: spawn2,
-    })
-
-    p1.start()
-    expect(FfmpegProcess.activeCount).toBe(before + 1)
-    p2.start()
-    expect(FfmpegProcess.activeCount).toBe(before + 2)
-
-    proc1.emit('close', 0)
-    expect(FfmpegProcess.activeCount).toBe(before + 1)
-    p2.stop()
-    proc2.emit('close', null)
-    expect(FfmpegProcess.activeCount).toBe(before)
+  it('is a pure process runner with no static concurrency globals', () => {
+    expect('activeCount' in FfmpegProcess).toBe(false)
   })
 
   it('writes the stdin payload and ends the stream', () => {
@@ -771,6 +811,30 @@ describe('ffmpegProcess', () => {
     }).start()
     expect(proc.stdin.write).not.toHaveBeenCalled()
     expect(proc.stdin.end).not.toHaveBeenCalled()
+  })
+
+  it('streams chunks to stdin and closes cleanly when keepStdinOpen is enabled', () => {
+    const { proc, spawn } = fakeSpawn()
+    const ffmpeg = new FfmpegProcess({
+      path: '/usr/bin/ffmpeg',
+      args: [],
+      log,
+      spawn,
+      keepStdinOpen: true,
+    })
+    expect(ffmpeg.writeStdin(Buffer.from('before-start'))).toBe(false)
+
+    ffmpeg.start()
+    expect(proc.stdin.end).not.toHaveBeenCalled()
+    expect(ffmpeg.writeStdin(Buffer.from('OggS'))).toBe(true)
+    expect(proc.stdin.write).toHaveBeenCalledWith(Buffer.from('OggS'))
+    expect(() => proc.stdin.emit('error', Object.assign(new Error('EPIPE'), { code: 'EPIPE' }))).not.toThrow()
+
+    ffmpeg.endStdin()
+    expect(proc.stdin.end).toHaveBeenCalledOnce()
+
+    proc.emit('close', 0)
+    expect(ffmpeg.writeStdin(Buffer.from('after-close'))).toBe(false)
   })
 
   it('delivers stdout chunks in order', () => {
@@ -856,5 +920,37 @@ describe('ffmpegProcess', () => {
       onStdout: () => {},
     }).start()
     expect(() => proc.stdout.emit('error', Object.assign(new Error('ECONNRESET'), { code: 'ECONNRESET' }))).not.toThrow()
+  })
+
+  it('passes the redacted failure summary to onExit on non-zero exit and undefined on clean exit', () => {
+    const { proc, spawn } = fakeSpawn()
+    const seen: (string | undefined)[] = []
+    new FfmpegProcess({
+      path: '/usr/bin/ffmpeg',
+      args: [],
+      log,
+      spawn,
+      onExit: failure => seen.push(failure),
+    }).start()
+
+    proc.stderr.emit('data', Buffer.from('error reading rtsps://10.0.0.1:7441/abc?token=SECRET\n'))
+    proc.emit('close', 1)
+
+    expect(seen).toHaveLength(1)
+    expect(seen[0]).toContain('code 1')
+    expect(seen[0]).toContain('<stream-url-redacted>')
+    expect(seen[0]).not.toContain('SECRET')
+
+    const { proc: cleanProc, spawn: cleanSpawn } = fakeSpawn()
+    const cleanSeen: (string | undefined)[] = []
+    new FfmpegProcess({
+      path: '/usr/bin/ffmpeg',
+      args: [],
+      log,
+      spawn: cleanSpawn,
+      onExit: failure => cleanSeen.push(failure),
+    }).start()
+    cleanProc.emit('close', 0)
+    expect(cleanSeen).toEqual([undefined])
   })
 })

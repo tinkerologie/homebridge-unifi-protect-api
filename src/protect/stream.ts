@@ -1,5 +1,5 @@
-import type { Quality } from '../accessories/quality.js'
 import type { ProtectClient } from './client.js'
+import type { ChannelQuality } from './schemas.js'
 import { errorMessage } from './errors.js'
 
 interface Entry { url: string, at: number }
@@ -35,7 +35,7 @@ export class StreamUrls {
     private readonly ttlMs = 5 * 60_000,
   ) {}
 
-  async get(deviceId: string, quality: Quality | 'package'): Promise<string> {
+  async get(deviceId: string, quality: ChannelQuality): Promise<string> {
     const key = `${deviceId}:${quality}`
     const hit = this.cache.get(key)
     // performance.now(), never Date.now(): this hardware NTP-steps its wall
@@ -58,7 +58,7 @@ export class StreamUrls {
     return promise
   }
 
-  private async fetch(deviceId: string, quality: Quality | 'package', key: string): Promise<string> {
+  private async fetch(deviceId: string, quality: ChannelQuality, key: string): Promise<string> {
     const generation = this.generation
     const keyGeneration = this.keyGenerations.get(key) ?? 0
     let url: string | undefined
@@ -103,10 +103,6 @@ export class StreamUrls {
    * — dropping it from `inFlight` would only make a concurrent `get` open a
    * SECOND stream against the console — but its per-key generation is bumped,
    * so when it answers it will not write the entry back.
-   *
-   * A package accessory shares its parent's device id, so removing one also
-   * drops the parent's entries. That costs a refetch on the next stream,
-   * nothing more.
    */
   evict(deviceId: string): void {
     const prefix = `${deviceId}:`

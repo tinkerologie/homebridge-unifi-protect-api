@@ -2,7 +2,9 @@ import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
+import { MAX_STREAMS_RANGE } from '../homebridge-ui/public/config-ops.js'
 import { parseConfig, settingsFor, storeConsoleCert } from '../src/config.js'
+import { PLATFORM_NAME } from '../src/settings.js'
 
 // Passthrough, so storeConsoleCert's rename can be made to fail on demand.
 const fsFaults = vi.hoisted(() => ({ failRename: false, failChown: false, chowns: [] as [number, number][] }))
@@ -57,7 +59,52 @@ describe('parseConfig', () => {
   // form blank actually produces.
   it('rejects an empty host or api key', () => {
     expect(parseConfig({ ...minimal, host: '' }).success).toBe(false)
+    expect(parseConfig({ ...minimal, host: '   ' }).success).toBe(false)
     expect(parseConfig({ ...minimal, apiKey: '' }).success).toBe(false)
+  })
+
+  it.each([
+    '10.0.0.1',
+    '10.0.0.1:7443',
+    'udm.local',
+    'UDM-Pro.example.com:443',
+    '[fe80::1]',
+    '[::1]:7443',
+  ])('accepts valid Console address %s', (host) => {
+    const result = parseConfig({ ...minimal, host })
+    expect(result.success, host).toBe(true)
+    expect(result.success && result.data.host).toBe(host)
+  })
+
+  it('trims surrounding whitespace on Console host', () => {
+    const result = parseConfig({ ...minimal, host: '  10.0.0.1  ' })
+    expect(result.success).toBe(true)
+    expect(result.success && result.data.host).toBe('10.0.0.1')
+  })
+
+  it.each([
+    '1.2.3.4/x#',
+    '1.2.3.4/path',
+    '1.2.3.4?q=1',
+    '1.2.3.4#frag',
+    'user:pass@1.2.3.4',
+    'evil.com@10.0.0.1',
+    'https://10.0.0.1',
+    '10.0.0 .1',
+    '10.0.0.1:0',
+    '10.0.0.1:65536',
+    '10.0.0.1:abc',
+    '999.1.1.1',
+    'fe80::1',
+    '[fe80::1%en0]',
+    '[not-ipv6]',
+    '-bad.example.com',
+    'a\r\nb',
+  ])('rejects malformed or URL-injecting Console host %j', (host) => {
+    const result = parseConfig({ ...minimal, host })
+    expect(result.success, host).toBe(false)
+    expect(!result.success && result.error.issues.map(issue => issue.message).join(' '))
+      .toMatch(/not a valid Console address/i)
   })
 
   // Trust-on-first-use has nothing to store on a fresh install, and a config
@@ -157,6 +204,7 @@ describe('parseConfig', () => {
       // asks for, and a 2688x1512 transcode for a phone thumbnail is 27x the CPU.
       quality: 'auto',
       hksv: false,
+      recording: 'on-demand',
       icloudTier: '200gb',
     })
   })
@@ -174,6 +222,7 @@ describe('parseConfig', () => {
       exposeNewDevices: true,
       quality: 'low',
       hksv: false,
+      recording: 'on-demand',
       icloudTier: '200gb',
     })
 
@@ -185,6 +234,7 @@ describe('parseConfig', () => {
       exposeNewDevices: false,
       quality: 'auto',
       hksv: false,
+      recording: 'on-demand',
       icloudTier: '200gb',
     })
 
@@ -196,6 +246,19 @@ describe('parseConfig', () => {
       exposeNewDevices: true,
       quality: 'auto',
       hksv: true,
+      recording: 'prebuffer',
+      icloudTier: '200gb',
+    })
+
+    const byRecording = parseConfig({
+      ...minimal,
+      defaults: { recording: 'off' },
+    })
+    expect(byRecording.success && byRecording.data.defaults).toEqual({
+      exposeNewDevices: true,
+      quality: 'auto',
+      hksv: false,
+      recording: 'off',
       icloudTier: '200gb',
     })
   })
@@ -323,8 +386,34 @@ describe('settingsFor', () => {
     })
   })
 
-  it('leaves hksv off by default — the 50GB iCloud plan supports only one camera', () => {
+  it('leaves hksv off by default and defaults recording to on-demand', () => {
     expect(settingsFor(data, 'unseen').hksv).toBe(false)
+    expect(settingsFor(data, 'unseen').recording).toBe('on-demand')
+  })
+
+  it('maps explicit recording modes and legacy hksv overrides consistently', () => {
+    const parsed = parseConfig({
+      ...minimal,
+      defaults: { recording: 'prebuffer' },
+      devices: {
+        camOff: { recording: 'off' },
+        camLegacyFalse: { hksv: false },
+        camOnDemand: { recording: 'on-demand' },
+      },
+    })
+    expect(parsed.success).toBe(true)
+    if (!parsed.success)
+      return
+    expect(settingsFor(parsed.data, 'inherited')).toMatchObject({ recording: 'prebuffer', hksv: true })
+    expect(settingsFor(parsed.data, 'camOff')).toMatchObject({ recording: 'off', hksv: false })
+    expect(settingsFor(parsed.data, 'camLegacyFalse')).toMatchObject({ recording: 'on-demand', hksv: false })
+    expect(settingsFor(parsed.data, 'camOnDemand')).toMatchObject({ recording: 'on-demand', hksv: false })
+    expect(parseConfig({
+      ...minimal,
+      devices: {
+        bad: { recording: 'always' },
+      },
+    }).success).toBe(false)
   })
 
   // Recording audio is legally more restricted than video in many places, and
@@ -545,5 +634,39 @@ describe('storeConsoleCert', () => {
 
     expect(readFileSync(path, 'utf8')).toBe(original)
     expect(readdirSync(dirname(path))).toEqual(['config.json'])
+  })
+})
+
+describe('config.schema.json and custom UI contract', () => {
+  it('declares accurate Homebridge custom UI metadata and password-masked apiKey', () => {
+    const schema = JSON.parse(
+      readFileSync(new URL('../config.schema.json', import.meta.url), 'utf8'),
+    ) as {
+      pluginAlias: string
+      pluginType: string
+      singular: boolean
+      customUi: boolean
+      customUiPath: string
+      schema: {
+        properties: {
+          apiKey: { type: string, format?: string, required?: boolean }
+          maxStreams: { minimum?: number, maximum?: number }
+        }
+      }
+    }
+
+    expect(schema.pluginAlias).toBe(PLATFORM_NAME)
+    expect(schema.pluginType).toBe('platform')
+    expect(schema.singular).toBe(true)
+    expect(schema.customUi).toBe(true)
+    expect(schema.customUiPath).toBe('./homebridge-ui')
+    expect(schema.schema.properties.apiKey.format).toBe('password')
+    expect(schema.schema.properties.maxStreams.minimum).toBe(MAX_STREAMS_RANGE.min)
+    expect(schema.schema.properties.maxStreams.maximum).toBe(MAX_STREAMS_RANGE.max)
+  })
+
+  it('keeps homebridge-ui/public/index.html free of document wrapper tags', () => {
+    const html = readFileSync(new URL('../homebridge-ui/public/index.html', import.meta.url), 'utf8')
+    expect(html).not.toMatch(/<(?:html|head|body)\b/i)
   })
 })

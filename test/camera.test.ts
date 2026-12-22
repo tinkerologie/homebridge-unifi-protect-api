@@ -1,7 +1,11 @@
+import type { SensorSubtype } from '../src/accessories/sensors.js'
 import { readFileSync } from 'node:fs'
 import { inspect } from 'node:util'
+import hapReal from '@homebridge/hap-nodejs'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { applyChange, buildCameraServices, clearTrackedSensors, desiredSubtypes } from '../src/accessories/camera.js'
+import { applyChange, CameraAccessory, clearTrackedSensors, desiredSubtypes } from '../src/accessories/camera.js'
+import { isSensorSubtype, SENSOR_DESCRIPTORS, SENSOR_SUBTYPES } from '../src/accessories/sensors.js'
+import { WRITE_GRACE_MS } from '../src/accessories/write-grace.js'
 import { C, FakeAccessory, FakeHapStatusError, hap, hapSet, S } from './fake-hap.js'
 
 const cameras = JSON.parse(readFileSync('test/fixtures/cameras.json', 'utf8'))
@@ -88,24 +92,42 @@ const log = {
   success: vi.fn(),
 }
 
-function setup(device: Record<string, unknown>, setLed = vi.fn(async () => {})) {
+function setup(
+  device: Record<string, unknown>,
+  options: {
+    patchCamera?: (id: string, patch: Record<string, unknown>) => Promise<unknown>
+    now?: () => number
+  } = {},
+) {
+  const patchCamera = vi.fn(options.patchCamera ?? (async () => ({})))
   const accessory = new FakeAccessory()
-  const build = (next: Record<string, unknown> = device) =>
-    buildCameraServices(api, log as never, accessory as never, next, { setLed })
-  build()
-  return { accessory, build, setLed }
+  const cameraAccessory = new CameraAccessory({
+    api,
+    log: log as never,
+    accessory: accessory as never,
+    writer: { patchCamera },
+    now: options.now,
+  })
+  const sync = (next: Record<string, unknown> = device) => cameraAccessory.sync(next)
+  sync()
+  return {
+    accessory,
+    cameraAccessory,
+    sync,
+    patchCamera,
+  }
 }
 
 const subtypesOf = (a: FakeAccessory) => a.services.map(s => s.subtype).filter(Boolean).sort()
 
-describe('buildCameraServices', () => {
+describe('cameraAccessory', () => {
   beforeEach(() => vi.clearAllMocks())
 
-  it('keeps the existing bounded service prefixes and stable subtypes for long names', () => {
+  it('keeps bounded surrogate-safe sanitized service prefixes and stable subtypes for long names', () => {
     const device = byName('Doorbell')
     const { accessory } = setup({
       ...device,
-      name: 'A'.repeat(90),
+      name: `${'A'.repeat(47)}🚨\n\u202Eextra`,
       smartDetectSettings: {
         ...device.smartDetectSettings,
         objectTypes: ['licensePlate'],
@@ -116,7 +138,7 @@ describe('buildCameraServices', () => {
       [S.Doorbell, 'ring', 'Doorbell'],
       [S.Switch, 'led', 'Status LED'],
     ] as const) {
-      expect(accessory.getServiceById(type, subtype)?.displayName).toBe(`${'A'.repeat(48)} ${suffix}`)
+      expect(accessory.getServiceById(type, subtype)?.displayName).toBe(`${'A'.repeat(47)} ${suffix}`)
     }
   })
 
@@ -132,28 +154,25 @@ describe('buildCameraServices', () => {
     expect(accessory.getServiceById(S.MotionSensor, 'detect-person')).toBeDefined()
   })
 
-  it('is idempotent — a second build adds nothing and leaves one working LED handler', async () => {
-    const { accessory, build, setLed } = setup(byName('Doorbell'))
+  it('is idempotent — a second sync adds nothing and leaves one working LED handler', async () => {
+    const { accessory, sync, patchCamera } = setup(byName('Doorbell'))
     const before = accessory.services.length
     const led = accessory.getServiceById(S.Switch, 'led')!
 
-    build()
-    build()
+    sync()
+    sync()
 
     expect(accessory.services.length).toBe(before)
     expect(accessory.getServiceById(S.Switch, 'led')).toBe(led)
-    // hap-nodejs holds a single `set` handler, so a rebuild can only ever
-    // replace it — what must not break is that it still works and still
-    // writes exactly once.
     await led.getCharacteristic(C.On).setHandler!(true)
-    expect(setLed).toHaveBeenCalledTimes(1)
+    expect(patchCamera).toHaveBeenCalledTimes(1)
   })
 
   it('removes exactly the disabled type and leaves every other service intact', () => {
     const device = {
       ...byName('Driveway'),
     } as Record<string, unknown>
-    const { accessory, build } = setup(device)
+    const { accessory, sync } = setup(device)
     expect(subtypesOf(accessory)).toContain('detect-vehicle')
     const motion = accessory.getServiceById(S.MotionSensor, 'motion')!
 
@@ -161,7 +180,7 @@ describe('buildCameraServices', () => {
       objectTypes: ['person', 'animal'],
       audioTypes: [],
     }
-    build()
+    sync()
 
     expect(subtypesOf(accessory)).toEqual([
       'detect-animal',
@@ -169,24 +188,15 @@ describe('buildCameraServices', () => {
       'led',
       'motion',
     ])
-    // Not merely absent from the list — the surviving objects are the originals.
     expect(accessory.getServiceById(S.MotionSensor, 'motion')).toBe(motion)
     expect(accessory.getService(S.AccessoryInformation)).toBeDefined()
   })
 
-  // The Critical. `ProtectClient.validate` returns the RAW payload when
-  // cameraSchema fails, so one Ubiquiti field rename delivers a camera with no
-  // smartDetectSettings and no featureFlags. Read optimistically that yields
-  // ['motion'] — and an ungated removal loop then strips every smart-detect
-  // sensor, the Doorbell and the LED switch off a fully-built accessory,
-  // taking the user's automations with them. Third instance of this bug class
-  // in this repo; the other two were also Critical.
   it('removes nothing when a degraded payload arrives for a populated accessory', () => {
-    const { accessory, build } = setup(byName('Doorbell'))
+    const { accessory, sync } = setup(byName('Doorbell'))
     const before = [...accessory.services]
     expect(subtypesOf(accessory).length).toBe(7)
 
-    // Every shape validation can fail into: absent, and present-but-wrong-type.
     for (const degraded of [
       { id: byName('Doorbell').id, name: 'Doorbell' },
       {
@@ -202,15 +212,11 @@ describe('buildCameraServices', () => {
         smartDetectSettings: [],
         featureFlags: [],
       },
-      // The shape a field rename actually produces: both containers present and
-      // objects, both empty. A guard that only checks `isRecord` on the two
-      // containers passes this and strips the whole accessory.
       {
         ...byName('Doorbell'),
         smartDetectSettings: {},
         featureFlags: {},
       },
-      // One field renamed at a time — each still means "not understood".
       {
         ...byName('Doorbell'),
         smartDetectSettings: {
@@ -223,11 +229,8 @@ describe('buildCameraServices', () => {
         featureFlags: { hasSpeaker: true },
       },
     ]) {
-      build(degraded as Record<string, unknown>)
+      sync(degraded as Record<string, unknown>)
       expect(accessory.services, JSON.stringify(degraded).slice(0, 60)).toEqual(before)
-      // Checked per payload, not after the loop: a degraded payload that still
-      // happens to carry `mac` would restore the serial and hide the rewrite.
-      // A changed serial can make HomeKit treat this as a different accessory.
       expect(accessory.getService(S.AccessoryInformation)?.valueOf_(C.SerialNumber), 'SerialNumber').toBe(byName('Doorbell').mac)
     }
 
@@ -235,12 +238,10 @@ describe('buildCameraServices', () => {
     expect(JSON.stringify(log.warn.mock.calls)).toContain('keeping its existing sensors')
   })
 
-  // A camera that genuinely has every type disabled must still be diffed —
-  // otherwise the floor above would be indistinguishable from "never remove".
   it('still removes when the payload is understood and simply has nothing enabled', () => {
-    const { accessory, build } = setup(byName('Doorbell'))
+    const { accessory, sync } = setup(byName('Doorbell'))
 
-    build({
+    sync({
       ...byName('Doorbell'),
       smartDetectSettings: { objectTypes: [], audioTypes: [] },
     })
@@ -248,15 +249,12 @@ describe('buildCameraServices', () => {
     expect(subtypesOf(accessory)).toEqual(['led', 'motion', 'ring'])
   })
 
-  // Task 4 adds CameraController streaming and a package-camera service. Those
-  // must survive without registering anything here — tearing them down and
-  // rebuilding them each discovery would kill an active stream.
   it('leaves services owned by other modules alone', () => {
-    const { accessory, build } = setup(byName('Driveway'))
+    const { accessory, sync } = setup(byName('Driveway'))
     const foreign = accessory.addService(S.Switch, 'Streaming', 'camera-stream')
 
-    build()
-    build({
+    sync()
+    sync({
       ...byName('Driveway'),
       smartDetectSettings: { objectTypes: [], audioTypes: [] },
     })
@@ -265,24 +263,19 @@ describe('buildCameraServices', () => {
   })
 
   it('never removes a subtype-less service such as accessory information', () => {
-    const { accessory, build } = setup({ id: 'x' })
-    build()
+    const { accessory, sync } = setup({ id: 'x' })
+    sync()
     expect(accessory.getService(S.AccessoryInformation)).toBeDefined()
     expect(subtypesOf(accessory)).toEqual(['motion'])
   })
 
-  // hap-nodejs 2.1.9 declares ConfiguredName on none of the service types this
-  // module creates, so writing it logged a "[HAP] ... Adding anyway." warning
-  // per service — ~23 lines on this console's first boot. The user's rename
-  // survives because the name is written once, at creation, and never again.
   it('names a service once at creation, never rewrites it, and never writes ConfiguredName', () => {
-    const { accessory, build } = setup(byName('Garage'))
+    const { accessory, sync } = setup(byName('Garage'))
     const motion = accessory.getServiceById(S.MotionSensor, 'motion')!
     expect(motion.displayName).toBe('Garage Motion')
 
-    // A later discovery, including one where the console renamed the device.
-    build()
-    build({
+    sync()
+    sync({
       ...byName('Garage'),
       name: 'Back Door',
     })
@@ -297,33 +290,28 @@ describe('buildCameraServices', () => {
     expect(accessory.getServiceById(S.MotionSensor, 'motion')?.displayName).toBe('Camera Motion')
   })
 
-  it('writes the LED through to Protect and rejects the write when Protect refuses', async () => {
-    const setLed = vi.fn(async () => {})
+  it('writes the LED PATCH payload through to Protect, updates context optimistically, and rejects on refusal', async () => {
+    const patchCamera = vi.fn(async () => ({}))
     const { accessory } = setup({
       ...byName('Backyard'),
-    }, setLed)
+    }, { patchCamera })
     const on = accessory.getServiceById(S.Switch, 'led')!.getCharacteristic(C.On)
-    // ledSettings.isEnabled is true on Backyard, so HomeKit starts on.
     expect(on.value).toBe(true)
 
     const fire = (value: unknown) => Promise.resolve(on.setHandler!(value))
     await fire(false)
-    expect(setLed).toHaveBeenCalledWith(byName('Backyard').id, false)
+    expect(patchCamera).toHaveBeenCalledWith(byName('Backyard').id, {
+      ledSettings: { isEnabled: false },
+    })
+    expect((accessory.context.device as { ledSettings: { isEnabled: boolean } }).ledSettings.isEnabled).toBe(false)
 
-    // A handler that resolves tells HAP the write succeeded and HAP commits the
-    // new value — so a failed write MUST reject, or the switch sticks on a
-    // state Protect never accepted.
-    // The error carries a credential the way a real client error does: on
-    // `cause`, out of the request context. `log.warn(msg, err)` would leak it
-    // through util.inspect — and a test that only asserts a positive substring
-    // appears would pass anyway. Assert the negative, and the argument shapes.
     const secret = 'sk-live-DO-NOT-LOG-9f3b21'
     const refusal = new Error('403 from Protect')
     ;(refusal as Error & { cause?: unknown }).cause = {
       apiKey: secret,
       headers: { 'x-api-key': secret },
     }
-    setLed.mockRejectedValueOnce(refusal)
+    patchCamera.mockRejectedValueOnce(refusal)
     await expect(fire(true)).rejects.toBeInstanceOf(FakeHapStatusError)
 
     const calls = [
@@ -335,13 +323,59 @@ describe('buildCameraServices', () => {
     expect(log.warn).toHaveBeenCalled()
     expect(JSON.stringify(log.warn.mock.calls)).toContain('403 from Protect')
     for (const call of calls) {
-      // A non-string argument is the leak vector itself: Homebridge runs
-      // util.inspect over it, which walks `cause`.
       for (const arg of call)
         expect(typeof arg, JSON.stringify(String(arg)).slice(0, 60)).toBe('string')
-      // Belt to that brace — serialise every argument however it is shaped.
       expect(call.map(a => inspect(a, { depth: 10 })).join(' ')).not.toContain(secret)
     }
+  })
+
+  it('holds the optimistic LED state across stale syncs during Write Grace and yields after expiry', async () => {
+    let now = 0
+    const doorbell = byName('Doorbell')
+    const { accessory, sync } = setup(doorbell, {
+      now: () => now,
+    })
+    const on = accessory.getServiceById(S.Switch, 'led')!.getCharacteristic(C.On)
+    expect(on.value).toBe(false)
+
+    expect(await hapSet(on, true)).toBe(0)
+
+    // Stale Console snapshot or deviceUpdate arriving inside the 10-second Write Grace window.
+    now = WRITE_GRACE_MS - 1
+    sync({
+      ...doorbell,
+      ledSettings: { isEnabled: false },
+    })
+    expect(on.value).toBe(true)
+    expect((accessory.context.device as { ledSettings: { isEnabled: boolean } }).ledSettings.isEnabled).toBe(true)
+
+    // Once Write Grace expires, Console state takes over again.
+    now = WRITE_GRACE_MS
+    sync({
+      ...doorbell,
+      ledSettings: { isEnabled: false },
+    })
+    expect(on.value).toBe(false)
+    expect((accessory.context.device as { ledSettings: { isEnabled: boolean } }).ledSettings.isEnabled).toBe(false)
+  })
+
+  it('clears Write Grace and detaches the LED set handler on dispose', async () => {
+    const doorbell = byName('Doorbell')
+    const { accessory, cameraAccessory, sync } = setup(doorbell, {
+      now: () => 0,
+    })
+    const on = accessory.getServiceById(S.Switch, 'led')!.getCharacteristic(C.On)
+
+    await hapSet(on, true)
+    cameraAccessory.dispose()
+
+    expect(on.setHandler).toBeUndefined()
+    // Syncing after dispose sees no active Write Grace.
+    sync({
+      ...doorbell,
+      ledSettings: { isEnabled: false },
+    })
+    expect(on.value).toBe(false)
   })
 })
 
@@ -395,41 +429,81 @@ describe('applyChange', () => {
     expect(co.valueOf_(C.CarbonMonoxideDetected)).toBe(C.CarbonMonoxideDetected.CO_LEVELS_NORMAL)
   })
 
-  // Unreachable from the router today, but Task 5 owns the LED and this is
-  // where a stray `led` change would silently write MotionDetected on a Switch.
-  it('never writes a sensor characteristic onto the LED switch', () => {
-    const { accessory } = setup(byName('Garage'))
-    const led = accessory.getServiceById(S.Switch, 'led')!
-    const on = led.valueOf_(C.On)
-
-    applyChange(api, accessory as never, { deviceId: device.id, subtype: 'led', active: true })
-
-    expect(led.valueOf_(C.MotionDetected)).toBeUndefined()
-    expect(led.valueOf_(C.On)).toBe(on)
+  it('rejects non-sensor subtypes like led at the type level and in the subtype guard', () => {
+    expect(isSensorSubtype('led')).toBe(false)
+    expect(isSensorSubtype('__proto__')).toBe(false)
+    expect(isSensorSubtype('nonsense')).toBe(false)
+    for (const subtype of SENSOR_SUBTYPES) {
+      expect(isSensorSubtype(subtype)).toBe(true)
+      expect(SENSOR_DESCRIPTORS[subtype].subtype).toBe(subtype)
+    }
+    // Compile-time check: 'led' is not a SensorSubtype, eliminating the old runtime guard.
+    // @ts-expect-error -- 'led' is a switch service subtype, never a SensorSubtype.
+    const invalid: SensorSubtype = 'led'
+    expect(invalid).toBe('led')
   })
 
-  it('ignores a subtype with no service without throwing', () => {
+  it('ignores a valid sensor subtype with no service without throwing', () => {
     const { accessory } = setup(byName('Sidegate'))
-
-    // Unknown to the builder entirely, and known-but-not-built on this camera.
-    for (const subtype of [
-      'nonsense',
+    const absent: SensorSubtype[] = [
       'detect-vehicle',
+      'detect-animal',
+      'detect-package',
+      'detect-licensePlate',
+      'detect-face',
       'ring',
-      'led',
       'audio-alrmSmoke',
-    ])
+      'audio-alrmCmonx',
+    ]
+
+    for (const subtype of absent)
       expect(() => applyChange(api, accessory as never, { deviceId: 'x', subtype, active: true }), subtype).not.toThrow()
 
-    // Sidegate enabled only person detection on the capturing console, so the
-    // sense of this assertion has flipped versus the old fixture: vehicle and
-    // animal sensors are legitimately not built.
     expect(subtypesOf(accessory)).toEqual(['detect-person', 'motion'])
+  })
+
+  it('builds and drives all camera sensor services on real HAP-NodeJS 2.4 without warnings', () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const realApi = { hap: hapReal } as never
+      const realAccessory = new hapReal.Accessory('All Sensors', hapReal.uuid.generate('all-sensors-cam'))
+      const cameraAccessory = new CameraAccessory({
+        api: realApi,
+        log: log as never,
+        accessory: realAccessory as never,
+        writer: {
+          patchCamera: vi.fn(async () => ({})),
+        },
+      })
+      cameraAccessory.sync({
+        ...byName('Doorbell'),
+        smartDetectSettings: {
+          objectTypes: [
+            'person',
+            'vehicle',
+            'animal',
+            'package',
+            'licensePlate',
+            'face',
+          ],
+          audioTypes: ['alrmSmoke', 'alrmCmonx'],
+        },
+        featureFlags: { hasSpeaker: true, hasLedStatus: true },
+      })
+
+      for (const subtype of SENSOR_SUBTYPES) {
+        applyChange(realApi, realAccessory as never, { deviceId: 'cam1', subtype, active: true })
+        applyChange(realApi, realAccessory as never, { deviceId: 'cam1', subtype, active: false })
+      }
+      clearTrackedSensors(realApi, realAccessory as never)
+      expect(warnSpy).not.toHaveBeenCalled()
+    }
+    finally {
+      warnSpy.mockRestore()
+    }
   })
 })
 
-// HAP restores cached characteristic values, but the tracker starts empty: a
-// sensor detected at shutdown would otherwise come back stuck on.
 describe('clearTrackedSensors', () => {
   it('clears every tracker-owned sensor and leaves everything else alone', () => {
     const accessory = new FakeAccessory()
@@ -447,22 +521,96 @@ describe('clearTrackedSensors', () => {
     expect(smoke.valueOf_(C.SmokeDetected)).toBe(C.SmokeDetected.SMOKE_NOT_DETECTED)
     expect(co.valueOf_(C.CarbonMonoxideDetected)).toBe(C.CarbonMonoxideDetected.CO_LEVELS_NORMAL)
     expect(led.valueOf_(C.On)).toBe(true)
-    // A stateless ring has nothing to clear, and writing it would fire a press.
     expect(ring.valueOf_(C.ProgrammableSwitchEvent)).toBeUndefined()
   })
 })
 
 describe('a failed status LED write', () => {
-  // HAP stores the failed write's status and returns it on every later read.
   it('does not leave the switch stuck on No Response', async () => {
-    const { accessory } = setup(byName('Garage'), vi.fn(async () => {
-      throw new Error('console rejected it')
-    }))
+    const { accessory } = setup(byName('Garage'), {
+      patchCamera: vi.fn(async () => {
+        throw new Error('console rejected it')
+      }),
+    })
     const led = accessory.getServiceById(S.Switch, 'led')!.getCharacteristic(C.On)
 
     expect(await hapSet(led, false)).toBe(-70402)
     await new Promise(resolve => setImmediate(resolve))
 
     expect(led.statusCode).toBe(0)
+  })
+})
+
+describe('native CameraOperatingModeIndicator sync', () => {
+  it('syncs Protect status LED into CameraGlobalOperatingMode and keeps both indicators aligned under Write Grace', async () => {
+    let now = 1_000
+    const doorbell = byName('Doorbell')
+    const { accessory, cameraAccessory, patchCamera, sync } = setup(doorbell, {
+      now: () => now,
+    })
+    const globalMode = accessory.addService(S.CameraGlobalOperatingMode, 'Camera Global Operating Mode')
+    const indicator = globalMode.getCharacteristic(C.CameraOperatingModeIndicator)
+    const ledSwitch = accessory.getServiceById(S.Switch, 'led')!.getCharacteristic(C.On)
+
+    sync({
+      ...doorbell,
+      ledSettings: { isEnabled: false },
+    })
+    expect(indicator.value).toBe(false)
+    expect(ledSwitch.value).toBe(false)
+    expect(cameraAccessory.statusLedEnabled).toBe(false)
+
+    // Native Apple Home CameraOperatingModeIndicator write updates Protect,
+    // updates the LED switch, and activates ten-second Write Grace.
+    await cameraAccessory.setStatusLed(true)
+    expect(patchCamera).toHaveBeenCalledWith(doorbell.id, {
+      ledSettings: { isEnabled: true },
+    })
+    expect(ledSwitch.value).toBe(true)
+    expect(indicator.value).toBe(true)
+
+    // Stale Console echo inside Write Grace does not revert either indicator.
+    now = 5_000
+    sync({
+      ...doorbell,
+      ledSettings: { isEnabled: false },
+    })
+    expect(indicator.value).toBe(true)
+    expect(ledSwitch.value).toBe(true)
+
+    // Toggling the LED switch also updates CameraOperatingModeIndicator.
+    await hapSet(ledSwitch, false)
+    expect(indicator.value).toBe(false)
+  })
+
+  it('reverts CameraOperatingModeIndicator and logs a warning if setStatusLed fails', async () => {
+    const garage = byName('Garage')
+    const { accessory, cameraAccessory, sync } = setup(garage, {
+      patchCamera: vi.fn(async () => {
+        throw new Error('console busy')
+      }),
+    })
+    const globalMode = accessory.addService(S.CameraGlobalOperatingMode, 'Camera Global Operating Mode')
+    const indicator = globalMode.getCharacteristic(C.CameraOperatingModeIndicator)
+
+    sync({
+      ...garage,
+      ledSettings: { isEnabled: true },
+    })
+    expect(indicator.value).toBe(true)
+
+    indicator.updateValue(false)
+    await cameraAccessory.setStatusLed(false)
+    expect(indicator.value).toBe(true)
+    expect(log.warn).toHaveBeenCalled()
+    expect(log.warn.mock.calls.flat().join(' ')).toContain('console busy')
+  })
+
+  it('ignores setStatusLed on cameras without a status LED', async () => {
+    const sidegate = byName('Sidegate') // hasLedStatus: false
+    const { cameraAccessory, patchCamera } = setup(sidegate)
+    expect(cameraAccessory.statusLedEnabled).toBeUndefined()
+    await cameraAccessory.setStatusLed(true)
+    expect(patchCamera).not.toHaveBeenCalled()
   })
 })

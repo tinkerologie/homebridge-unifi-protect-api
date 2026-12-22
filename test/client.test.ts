@@ -275,7 +275,7 @@ describe('protectClient validation degrades instead of throwing', () => {
     expect(log.warn).toHaveBeenCalledTimes(1)
   })
 
-  it('degrades when a firmware update adds a fifth quality tier to the strict RTSPS schema', async () => {
+  it('degrades when a firmware update adds a fifth Substream to the strict RTSPS schema', async () => {
     // existingRtspsStreamsSchema is one of only two strictObject schemas in the
     // whole API, so an unknown key is a hard validation failure. Stream lookup
     // must survive it.
@@ -507,5 +507,30 @@ describe('protectClient talkback conflicts', () => {
     await expect(client.createTalkbackSession('cam1')).rejects.toBeInstanceOf(ProtectConflictError)
 
     expect(http).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('protectClient shared ConsoleTrust', () => {
+  it('reads the pinned certificate dynamically from an injected trust anchor with no mutable consoleCert field', async () => {
+    let cert: string | undefined
+    const http = vi.fn<HttpRequestFn>(async () => jsonResponse(fixture('meta-info')))
+    const client = new ProtectClient({
+      host: '192.168.1.1',
+      apiKey: API_KEY,
+      httpRequest: http,
+      trust: {
+        getCert: () => cert,
+      },
+      queue: { maxRetries: 0 },
+    })
+
+    expect('consoleCert' in client).toBe(false)
+
+    await client.getMetaInfo()
+    expect(http.mock.calls[0]![1]?.consoleCert).toBeUndefined()
+
+    cert = 'LEARNED-PEM'
+    await client.getMetaInfo()
+    expect(http.mock.calls[1]![1]?.consoleCert).toBe('LEARNED-PEM')
   })
 })

@@ -1,6 +1,7 @@
 import type { HttpRequestFn } from './http.js'
 import type { RequestQueueOptions, RunPolicy } from './queue.js'
 import type { ChannelQuality, SnapshotChannel } from './schemas.js'
+import type { ConsoleTrustAnchor } from './trust.js'
 import { Buffer } from 'node:buffer'
 import { z } from 'zod'
 import { API_BASE_PATH } from '../settings.js'
@@ -44,7 +45,9 @@ export interface ProtectClientOptions {
   httpRequest?: HttpRequestFn
   queue?: RequestQueueOptions
   timeoutMs?: number
-  /** PEM of the trusted console certificate. See `consoleCert` on the class. */
+  /** Shared Console Trust anchor queried read-only on every request. */
+  trust?: ConsoleTrustAnchor
+  /** Static trusted PEM shorthand for direct unit tests that do not construct a `ConsoleTrust`. */
   consoleCert?: string
 }
 
@@ -105,12 +108,10 @@ export class ProtectClient {
   /** Schema drift is permanent for a session; warning once per message keeps the log usable. */
   private readonly warned = new Set<string>()
   /**
-   * Trust anchor for every request. Writable because trust-on-first-use happens
-   * after construction: the platform builds the client from config (where the
-   * PEM may not be stored yet), then sets it once the console's certificate has
-   * been read and trusted. Until it is set, `httpsRequestFn` refuses to send.
+   * Read-only Console Trust anchor queried on every request. Until it returns a
+   * verified PEM, `httpsRequestFn` refuses to send.
    */
-  consoleCert?: string
+  private readonly trust: ConsoleTrustAnchor
 
   constructor(options: ProtectClientOptions) {
     this.baseUrl = `https://${options.host}${API_BASE_PATH}`
@@ -119,7 +120,10 @@ export class ProtectClient {
     this.httpRequest = options.httpRequest ?? httpsRequestFn
     this.queue = new RequestQueue(options.queue)
     this.timeoutMs = options.timeoutMs ?? 15_000
-    this.consoleCert = options.consoleCert
+    const staticCert = options.consoleCert
+    this.trust = options.trust ?? {
+      getCert: () => staticCert,
+    }
   }
 
   getMetaInfo(): Promise<z.infer<typeof metaInfoSchema>> {
@@ -287,7 +291,7 @@ export class ProtectClient {
           },
           body: payload,
           timeoutMs,
-          consoleCert: this.consoleCert,
+          consoleCert: this.trust.getCert(),
         })
       }
       catch (error) {

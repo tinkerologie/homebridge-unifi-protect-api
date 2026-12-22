@@ -1,6 +1,5 @@
-import { Buffer } from 'node:buffer'
-import { request as httpsRequest } from 'node:https'
-import { pinnedTlsOptions } from './cert.js'
+import type { Buffer } from 'node:buffer'
+import { pinnedHttpsRequest } from '../../homebridge-ui/transport.js'
 
 export interface HttpResponse {
   status: number
@@ -28,46 +27,8 @@ export type HttpRequestFn = (url: string, options?: HttpOptions) => Promise<Http
  * Non-2xx responses resolve rather than reject — mapping status codes to typed
  * errors is the client's job, so this stays a dumb pipe.
  *
- * `fetch` is deliberately not used: it cannot be given a custom trust anchor in
- * node without an undici dispatcher, and silently ignores an `agent` option —
- * so it cannot talk to the console's self-signed certificate at all.
+ * Delegates to the shared plain-ESM transport under `homebridge-ui/transport.js`
+ * (ADR-0002) so the plugin and the settings UI server share one fail-closed,
+ * pinned-TLS, absolute-deadline implementation.
  */
-export const httpsRequestFn: HttpRequestFn = (url, options = {}) =>
-  new Promise((resolve, reject) => {
-    // Fail closed. Without a pinned certificate this request could only be sent
-    // by disabling verification, and the headers carry the API key — so it is
-    // not sent at all. The platform pins before it makes any request.
-    if (!options.consoleCert) {
-      reject(new Error('Refusing to send a request before the console\'s certificate has been trusted.'))
-      return
-    }
-    const req = httpsRequest(
-      url,
-      {
-        method: options.method ?? 'GET',
-        headers: options.headers,
-        // Pinned to the console's own certificate — see pinnedTlsOptions. Scoped
-        // to this request, never NODE_TLS_REJECT_UNAUTHORIZED (process-wide).
-        ...pinnedTlsOptions(options.consoleCert),
-      },
-      (res) => {
-        const chunks: Buffer[] = []
-        res.on('data', (c: Buffer) => chunks.push(c))
-        res.on('end', () => resolve({
-          status: res.statusCode ?? 0,
-          headers: res.headers,
-          body: Buffer.concat(chunks),
-        }))
-        res.on('error', reject)
-      },
-    )
-    // Absolute, from now. req.setTimeout is an idle timer that every received
-    // chunk resets, so a console trickling a response could outlive the
-    // request's deadline — and the write budget HomeKit depends on.
-    const deadline = setTimeout(() => req.destroy(new Error('Request timed out')), options.timeoutMs ?? 15_000)
-    req.on('close', () => clearTimeout(deadline))
-    req.on('error', reject)
-    if (options.body)
-      req.write(options.body)
-    req.end()
-  })
+export const httpsRequestFn: HttpRequestFn = pinnedHttpsRequest

@@ -6,8 +6,10 @@ import {
   existingRtspsStreamsSchema,
   externalArmProfilePatchSchema,
   externalArmProfileRequestSchema,
+  externalArmProfileSchema,
   fobArmControlSettingsSchema,
   fobKeypadSettingsSchema,
+  integrationExternalArmProfileSchema,
   lightSchema,
   linkStationThreadStateSchema,
   liveviewSchema,
@@ -61,10 +63,55 @@ describe('generated schemas parse real hardware payloads', () => {
     expect(externalArmProfileRequestSchema.shape.schedule.safeParse(allDay).success).toBe(true)
   })
 
-  it('accepts the 7.3.70 fob controls and validates keypad volume bounds', () => {
+  it('accepts the 7.4.119 fob controls and validates keypad indicator bounds', () => {
+    const validKeypad = {
+      beepEnabled: true,
+      beepVolume: 50,
+      armIndicatorEnabled: true,
+      armIndicatorInterval: 5,
+      armIndicatorBrightness: 80,
+      nightIndicatorEnabled: false,
+      nightIndicatorInterval: 10,
+      nightIndicatorBrightness: 25,
+    }
     expect(fobArmControlSettingsSchema.safeParse({ enabled: true, armProfileId: null, nightProfileId: null }).success).toBe(true)
-    expect(fobKeypadSettingsSchema.safeParse({ beepEnabled: true, beepVolume: 50 }).success).toBe(true)
-    expect(fobKeypadSettingsSchema.safeParse({ beepEnabled: true, beepVolume: 101 }).success).toBe(false)
+    expect(fobKeypadSettingsSchema.safeParse(validKeypad).success).toBe(true)
+    expect(fobKeypadSettingsSchema.safeParse({ ...validKeypad, beepVolume: 101 }).success).toBe(false)
+    expect(fobKeypadSettingsSchema.safeParse({ ...validKeypad, armIndicatorInterval: 0 }).success).toBe(false)
+    expect(fobKeypadSettingsSchema.safeParse({ ...validKeypad, nightIndicatorBrightness: 101 }).success).toBe(false)
+  })
+
+  it('validates the 7.4.119 external arm profile PIN code and lockout fields', () => {
+    expect(externalArmProfilePatchSchema.safeParse({
+      pin_codes: [
+        { title: 'Guest', code: '1234' },
+      ],
+    }).success).toBe(true)
+    expect(externalArmProfilePatchSchema.safeParse({
+      pin_codes: [
+        { title: 'Guest', code: '12345' },
+      ],
+    }).success).toBe(false)
+    expect(externalArmProfilePatchSchema.safeParse({ pin_codes: null }).success).toBe(true)
+    expect(externalArmProfileSchema.safeParse({
+      id: 'p1',
+      title: 'Away',
+      alarm_ids: [],
+      created_at: '2026-12-22T00:00:00Z',
+      state: 'disarmed',
+      arms_without_pin: true,
+      skips_pin_lockout: false,
+    }).success).toBe(true)
+    expect(integrationExternalArmProfileSchema.safeParse({
+      id: 'p1',
+      modelKey: 'externalArmProfile',
+      title: 'Away',
+      alarm_ids: [],
+      created_at: '2026-12-22T00:00:00Z',
+      state: 'disarmed',
+      arms_without_pin: true,
+      skips_pin_lockout: true,
+    }).success).toBe(true)
   })
 
   it('validates the 7.3.70 thread network fields and optional network state', () => {
