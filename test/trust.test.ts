@@ -196,4 +196,12 @@ describe('consoleTrust', () => {
     await expect(pendingFail).resolves.toBe('cancelled')
     expect(log.warn).not.toHaveBeenCalled()
   })
+
+  it('uses the default certificate reader when readCert is not overridden', () => {
+    const trust = new ConsoleTrust({
+      host: '10.0.0.1',
+      log: makeLog(),
+    })
+    expect(trust.getCert()).toBeUndefined()
+  })
 })

@@ -60,6 +60,10 @@ export interface PlatformDependencies {
   configReloadDebounceMs?: number
 }
 
+function formatZodIssues(issues: readonly { path: readonly PropertyKey[], message: string }[]): string {
+  return issues.map(i => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; ')
+}
+
 function sourceStateForDevice(state: unknown): CameraSourceState {
   if (state === 'DISCONNECTED')
     return 'away'
@@ -211,7 +215,7 @@ export class UniFiProtectPlatform implements DynamicPlatformPlugin {
     }
     const parsed = parseConfig(rawConfig)
     if (!parsed.success) {
-      const detail = parsed.error.issues.map(i => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; ')
+      const detail = formatZodIssues(parsed.error.issues)
       this.log.error(`Configuration is invalid, the platform will not start. ${detail}`)
       return
     }
@@ -322,7 +326,7 @@ export class UniFiProtectPlatform implements DynamicPlatformPlugin {
 
     const parsed = configSchema.safeParse(block)
     if (!parsed.success) {
-      const detail = parsed.error.issues.map(i => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; ')
+      const detail = formatZodIssues(parsed.error.issues)
       this.log.warn(`Ignoring invalid configuration in "${configPath}" during live reload: ${detail}`)
       return false
     }

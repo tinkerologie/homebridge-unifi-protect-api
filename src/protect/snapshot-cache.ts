@@ -180,18 +180,14 @@ export class SnapshotCache {
       let totalBytes = 0
       let settled = false
 
-      let onAbort: (() => void) | undefined
       let timeout: ReturnType<typeof setTimeout> | undefined
+      let onAbort!: () => void
       const finish = (err?: Error, value?: Buffer) => {
         if (settled)
           return
         settled = true
-        if (timeout) {
-          clearTimeout(timeout)
-          timeout = undefined
-        }
-        if (onAbort)
-          signal?.removeEventListener('abort', onAbort)
+        clearTimeout(timeout)
+        signal?.removeEventListener('abort', onAbort)
         if (err)
           reject(err)
         else

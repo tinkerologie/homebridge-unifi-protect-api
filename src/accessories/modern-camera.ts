@@ -194,7 +194,7 @@ interface ManagedCameraEntry {
   activeTalkbacks: Set<ModernTalkbackSink>
   problemSubscription?: Disposable
   sourceState: CameraSourceState
-  appliedOptions?: AppliedCameraOptions
+  appliedOptions: AppliedCameraOptions
   onStatusLedChange?: (on: boolean) => Promise<void> | void
   disposed: boolean
   warnedMissingOpus: boolean
@@ -560,15 +560,13 @@ export class ModernCameraHost {
       return undefined
 
     const nextOptions = this.resolveAppliedOptions(attach)
-    if (existing.appliedOptions) {
-      if ((existing.appliedOptions.recording === 'off') !== (nextOptions.recording === 'off')) {
-        this.options.log.warn(`Changing recording between off and enabled for "${label}" requires a Homebridge restart. Keeping the current camera controller until restart.`)
-        return undefined
-      }
-      if (!sameSensorUuids(existing.appliedOptions.sensorUuids, nextOptions.sensorUuids)) {
-        this.options.log.warn(`Adding or removing video sensors for "${label}" requires a Homebridge restart. Keeping the current camera controller until restart.`)
-        return undefined
-      }
+    if ((existing.appliedOptions.recording === 'off') !== (nextOptions.recording === 'off')) {
+      this.options.log.warn(`Changing recording between off and enabled for "${label}" requires a Homebridge restart. Keeping the current camera controller until restart.`)
+      return undefined
+    }
+    if (!sameSensorUuids(existing.appliedOptions.sensorUuids, nextOptions.sensorUuids)) {
+      this.options.log.warn(`Adding or removing video sensors for "${label}" requires a Homebridge restart. Keeping the current camera controller until restart.`)
+      return undefined
     }
 
     if (typeof accessory.replaceController !== 'function') {

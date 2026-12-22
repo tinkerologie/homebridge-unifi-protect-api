@@ -554,6 +554,22 @@ describe('eventPipeline', () => {
     expect(pipeline.activeCount).toBe(0)
   })
 
+  it('drops the failsafe clear silently if the device was untracked before expiry', () => {
+    const tracked = new Set(['cam1'])
+    const { pipeline, batches } = makePipeline({ trackedDevices: tracked, failsafeMs: 1000 })
+    pipeline.ingest({
+      type: 'add',
+      item: { id: 'e1', device: 'cam1', type: 'motion' },
+    })
+    expect(batches).toHaveLength(1)
+
+    tracked.delete('cam1')
+    vi.advanceTimersByTime(1001)
+
+    expect(pipeline.activeCount).toBe(0)
+    expect(batches).toHaveLength(1)
+  })
+
   it('clearAll deactivates every open event and cancels its failsafe timer', () => {
     const { pipeline, batches } = makePipeline({ failsafeMs: 1000 })
     pipeline.ingest({

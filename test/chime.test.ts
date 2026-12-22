@@ -656,4 +656,55 @@ describe('chimeAccessory', () => {
     expect(bulb.valueOf_(C.Brightness)).toBe(0)
     expect(bulb.valueOf_(C.On)).toBe(false)
   })
+
+  it('handles dispose before sync, non-record ringSettings during Write Grace, writes without ringSettings, and write failure after dispose', async () => {
+    // 1. dispose() before sync() is a safe no-op.
+    const accessory = new FakeAccessory()
+    const fresh = new ChimeAccessory({
+      api,
+      log: log as never,
+      accessory: accessory as never,
+      writer: {
+        patchChime: vi.fn(async () => ({})),
+      },
+    })
+    expect(() => fresh.dispose()).not.toThrow()
+
+    // 2. Write Grace preserves non-record elements inside ringSettings.
+    let now = 1_000
+    const { accessory: graceAcc, sync: graceSync } = setup(dingDong, {
+      now: () => now,
+    })
+    const graceBulb = graceAcc.getServiceById(S.Lightbulb, 'chime-volume')!
+    expect(await hapSet(graceBulb.getCharacteristic(C.Brightness), 65)).toBe(0)
+    now = 2_000
+    graceSync({
+      ...dingDong,
+      ringSettings: [
+        null,
+        { cameraId: 'c1', volume: 10 },
+      ],
+    })
+    expect(graceBulb.valueOf_(C.Brightness)).toBe(65)
+
+    // 3. Write on a chime with no ringSettings array sends empty ringSettings.
+    const { accessory: degradedAcc, patchChime: degradedPatch } = setup({ id: dingDong.id, name: 'Ding Dong' })
+    const degradedBulb = degradedAcc.getServiceById(S.Lightbulb, 'chime-volume')!
+    expect(await hapSet(degradedBulb.getCharacteristic(C.Brightness), 40)).toBe(0)
+    expect(degradedPatch).toHaveBeenCalledWith(dingDong.id, { ringSettings: [] })
+
+    // 4. Write failing AFTER dispose() (when bulbService is cleared) still rejects waiters cleanly.
+    let rejectPatch!: (error: Error) => void
+    const { accessory: dispAcc, chimeAccessory: dispChime } = setup(dingDong, {
+      patchChime: () => new Promise<void>((_resolve, reject) => {
+        rejectPatch = reject
+      }),
+    })
+    const dispBulb = dispAcc.getServiceById(S.Lightbulb, 'chime-volume')!
+    const pending = hapSet(dispBulb.getCharacteristic(C.Brightness), 30)
+    await new Promise(resolve => setImmediate(resolve))
+    dispChime.dispose()
+    rejectPatch(new Error('network down'))
+    expect(await pending).toBe(-70402)
+  })
 })

@@ -646,6 +646,48 @@ describe('snapshotCache', () => {
     expect(result).toBe(JPEG_A)
     expect(getSnapshot).toHaveBeenCalledTimes(1)
   })
+
+  it('handles clear() while a fetch is in flight and falls back cleanly with the default nodeSpawn', async () => {
+    let release!: (buf: Buffer) => void
+    const getSnapshot = vi.fn(() => new Promise<Buffer>((resolve) => {
+      release = resolve
+    }))
+    const cache = new SnapshotCache({
+      client: { getSnapshot },
+      log: makeLog(),
+    })
+
+    const pending = cache.getSnapshot({
+      deviceId: 'cam-clear',
+      label: 'Driveway',
+      width: 640,
+      height: 360,
+    })
+    cache.clear()
+    release(JPEG_A)
+    expect(await pending).toBe(JPEG_A)
+
+    // Default nodeSpawn when `spawn` override is omitted (process.execPath rejects `-hide_banner` and falls back).
+    const defaultSpawnCache = new SnapshotCache({
+      client: {
+        getSnapshot: vi.fn(async () => JPEG_B),
+      },
+      log: makeLog(),
+      ffmpegPath: process.execPath,
+    })
+    expect(await defaultSpawnCache.getSnapshot({
+      deviceId: 'cam-default-spawn',
+      label: 'Driveway',
+      width: 640,
+      height: 360,
+      keyframe: {
+        movie: KEYFRAME_MP4,
+        width: 1280,
+        height: 720,
+        age: 10,
+      },
+    })).toBe(JPEG_B)
+  })
 })
 
 describe('raceWithAbort', () => {

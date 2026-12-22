@@ -635,6 +635,21 @@ describe('storeConsoleCert', () => {
     expect(readFileSync(path, 'utf8')).toBe(original)
     expect(readdirSync(dirname(path))).toEqual(['config.json'])
   })
+
+  it('throws when platforms is missing and falls back to a sole UniFiProtect block when host differs', () => {
+    const missingPlatforms = write({
+      bridge: { name: 'Homebridge' },
+    })
+    expect(() => storeConsoleCert(missingPlatforms, '10.0.0.1', 'PEM')).toThrow(/no UniFiProtect platform block/)
+
+    const soleBlock = write({
+      platforms: [
+        { ...minimal, host: '10.0.0.2' },
+      ],
+    })
+    storeConsoleCert(soleBlock, '10.0.0.1', 'PEM-SOLE')
+    expect(read(soleBlock).platforms[0].consoleCert).toBe('PEM-SOLE')
+  })
 })
 
 describe('config.schema.json and custom UI contract', () => {

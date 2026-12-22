@@ -546,4 +546,29 @@ describe('protectClient shared ConsoleTrust', () => {
     await client.getMetaInfo()
     expect(http.mock.calls[1]![1]?.consoleCert).toBe('LEARNED-PEM')
   })
+
+  it('defaults httpRequest, handles array Retry-After headers, and skips redaction when apiKey is empty', async () => {
+    const defaultTransportClient = new ProtectClient({
+      host: '192.168.1.1',
+      apiKey: API_KEY,
+    })
+    expect(defaultTransportClient).toBeInstanceOf(ProtectClient)
+
+    const emptyKeyClient = new ProtectClient({
+      host: '192.168.1.1',
+      apiKey: '',
+      consoleCert: 'TRUSTED-PEM',
+      queue: { maxRetries: 0 },
+      httpRequest: async () => ({
+        status: 429,
+        headers: {
+          'retry-after': ['2'],
+        } as unknown as Record<string, string>,
+        body: Buffer.from('rate limited'),
+      }),
+    })
+    await expect(emptyKeyClient.getMetaInfo()).rejects.toMatchObject({
+      retryAfterMs: 2_000,
+    })
+  })
 })

@@ -275,7 +275,7 @@ export class EventPipeline {
     const changes: SensorChange[] = []
     for (const subtype of entry.subtypes) {
       const key = `${entry.deviceId}:${subtype}`
-      const next = (this.holders.get(key) ?? 1) - 1
+      const next = this.holders.get(key)! - 1
       if (next <= 0) {
         this.holders.delete(key)
         changes.push({ deviceId: entry.deviceId, subtype, active: false })

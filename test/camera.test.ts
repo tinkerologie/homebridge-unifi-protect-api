@@ -632,4 +632,17 @@ describe('native CameraOperatingModeIndicator sync', () => {
     expect(ledChar.setHandler).toBeUndefined()
     expect(accessory.getServiceById(S.Switch, 'led')).toBeUndefined()
   })
+
+  it('falls back to id, unknown serial, and defaultModel when mac, id, or modelKey are absent on understood payloads', () => {
+    const garage = byName('Garage')
+    const { mac: _mac, ...withoutMac } = garage as Record<string, unknown>
+    const { accessory: accWithId } = setup(withoutMac)
+    expect(accWithId.getService(S.AccessoryInformation)?.valueOf_(C.SerialNumber)).toBe(garage.id)
+
+    const { id: _id, modelKey: _mk, ...withoutMacIdModel } = withoutMac
+    const { accessory: accMinimal } = setup(withoutMacIdModel)
+    const info = accMinimal.getService(S.AccessoryInformation)
+    expect(info?.valueOf_(C.SerialNumber)).toBe('unknown')
+    expect(info?.valueOf_(C.Model)).toBe('camera')
+  })
 })

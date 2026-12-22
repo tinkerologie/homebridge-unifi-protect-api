@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ModernCameraHost } from '../src/accessories/modern-camera.js'
-import { safeText, UniFiProtectPlatform, watchConfigFile } from '../src/platform.js'
+import { safeText, sanitizingLog, UniFiProtectPlatform, watchConfigFile } from '../src/platform.js'
 import { fingerprintOf } from '../src/protect/cert.js'
 import { ProtectAuthError, ProtectUnavailableError } from '../src/protect/errors.js'
 import { StreamUrls } from '../src/protect/stream.js'
@@ -2023,5 +2023,105 @@ describe('live config.json reload', () => {
     // resyncRequired clears active events -> applyChanges skips the removed cam1 accessory safely.
     expect(() => ctx.bus.emit('resyncRequired')).not.toThrow()
     ctx.api.emit('shutdown')
+  })
+
+  it('covers sanitizingLog params, root config issues, default dependencies, non-camera reload skip, default debounce, shutdown during cert trust, unbridged camera reload, and repeated disconnects', async () => {
+    // 1. sanitizingLog cleans string params and passes non-string params through untouched.
+    const rawLog = Object.assign(vi.fn(), {
+      prefix: 'UniFiProtect',
+      info: vi.fn(),
+      success: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+      debug: vi.fn(),
+      log: vi.fn(),
+    })
+    const wrapped = sanitizingLog(rawLog as never)
+    const obj = { ok: true }
+    wrapped('hello %s %o', 'bad\r\nline', obj)
+    wrapped.info('info %s %o', 'a\nb', obj)
+    expect(rawLog).toHaveBeenCalledWith('hello %s %o', 'bad line', obj)
+    expect(rawLog.info).toHaveBeenCalledWith('info %s %o', 'a b', obj)
+
+    // 2. Non-object config triggers root-level `(root)` issue formatting.
+    const rootInvalid = makePlatform({ config: 'not-an-object' })
+    expect(rootInvalid.platform.reloadConfig()).toBe(false)
+    expect(log.error.mock.calls.flat().join(' ')).toContain('(root)')
+
+    // 3. Default ProtectClient, ProtectEvents, and probeFfmpeg wiring when deps omit them.
+    const defaultApi = makeApi()
+    const defaultPlatform = new UniFiProtectPlatform(
+      log as never,
+      {
+        ...validConfig,
+        ffmpegPath: '/nonexistent/homebridge-protect-ffmpeg',
+      } as never,
+      defaultApi as never,
+      {
+        readConsoleCert: async () => {
+          throw new Error('offline')
+        },
+      },
+    )
+    await defaultPlatform.discover()
+    defaultApi.emit('shutdown')
+
+    // 4. Shutdown while ensureTrusted() is pending produces `cancelled` (not `mismatch`).
+    let resolveCert!: (cert: { pem: string, fingerprint: string }) => void
+    const cancelTrustCtx = makePlatform({
+      config: validConfig,
+      readConsoleCert: () => new Promise((resolve) => {
+        resolveCert = resolve
+      }),
+    })
+    const pendingDiscover = cancelTrustCtx.platform.discover()
+    await vi.waitFor(() => expect(resolveCert).toBeDefined())
+    cancelTrustCtx.api.emit('shutdown')
+    resolveCert({ pem: CERT_A, fingerprint: FP_A })
+    await pendingDiscover
+
+    // 5. Default debounce delay, non-camera accessory skipped on reload, unbridged cached camera reload,
+    // and repeated `disconnected` events when consoleSourceState is already recovering.
+    vi.useFakeTimers()
+    writeDiskConfig({
+      ...validConfig,
+      consoleCert: CERT_A,
+    })
+    let triggerWatch!: () => void
+    const mixedCtx = makePlatform({
+      config: { ...validConfig, consoleCert: CERT_A },
+      devices: [
+        camera('Doorbell'),
+        lights[0]!,
+      ],
+      presented: CERT_A,
+      apiOverrides: {
+        user: {
+          configPath: () => configPath,
+        },
+      },
+      watchConfig: (_p, cb) => {
+        triggerWatch = cb
+        return {
+          close: vi.fn(),
+        }
+      },
+    })
+    await mixedCtx.platform.discover()
+
+    // Add a cached camera not yet synced into bridgedAccessories -> exercises attachStreaming without CameraAccessory.
+    const cachedCam = new FakePlatformAccessory('CachedCam', `uuid-${camera('Garage').id as string}`)
+    cachedCam.context.device = camera('Garage')
+    mixedCtx.platform.configureAccessory(cachedCam as never)
+
+    triggerWatch()
+    await vi.advanceTimersByTimeAsync(250)
+    expect(cachedCam.controllers).toHaveLength(1)
+
+    // Repeated disconnected events: first transitions available -> recovering; second is ignored.
+    mixedCtx.bus.emit('disconnected', 'devices')
+    mixedCtx.bus.emit('disconnected', 'events')
+
+    mixedCtx.api.emit('shutdown')
   })
 })

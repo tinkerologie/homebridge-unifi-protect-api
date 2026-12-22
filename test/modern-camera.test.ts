@@ -2232,4 +2232,164 @@ describe('modernCameraHost with real HAP-NodeJS 2.4.0 CameraController', () => {
 
     host.stopAll()
   })
+
+  it('covers Buffer probe stderr, sensor-less DoorbellController, post-dispose problem labels, fallback tier lookup, clean unexpected exit, unstopped defer cleanup, and post-shutdown probe settlement', async () => {
+    // 1. probeStreamVideoCodec with Buffer stderr on both success and error paths, plus missing stderr.
+    const ac = new AbortController()
+    expect(await probeStreamVideoCodec('/usr/bin/ffmpeg', 'rtsps://h/s', ac.signal, async () => ({
+      stderr: Buffer.from('Stream #0:0: Video: hevc (Main)'),
+    }))).toBe('hevc')
+    expect(await probeStreamVideoCodec('/usr/bin/ffmpeg', 'rtsps://h/s', ac.signal, async () => {
+      throw Object.assign(new Error('exit 1'), {
+        stderr: Buffer.from('Stream #0:0: Video: h264'),
+      })
+    })).toBe('h264')
+    await expect(probeStreamVideoCodec('/usr/bin/ffmpeg', 'rtsps://h/s', ac.signal, async () => {
+      throw new Error('no stderr attached')
+    })).rejects.toThrow(/Could not detect input video codec/)
+
+    // 2. DoorbellController with external Doorbell service and no MotionSensor (`sensors === undefined`),
+    // plus onCameraProblem callback firing after dispose() (falls back to accessoryUUID as label).
+    let problemCallback!: (problem: CameraProblem) => void
+    let capturedDelegate!: MultiTierStreamingDelegate
+    const children: FakeChild[] = []
+    const api = {
+      hap: {
+        ...hap,
+        onCameraProblem: vi.fn((_uuid: string, fn: (problem: CameraProblem) => void) => {
+          problemCallback = fn
+          return {
+            [Symbol.dispose]: vi.fn(),
+          }
+        }),
+        CameraController: class SpyCamera extends hap.CameraController {
+          constructor(options: ConstructorParameters<typeof hap.CameraController>[0]) {
+            super(options)
+            if ('cameraCapabilities' in options && options.cameraCapabilities)
+              capturedDelegate = options.cameraCapabilities.streaming.delegate
+          }
+        },
+        DoorbellController: class SpyDoorbell extends hap.DoorbellController {
+          constructor(options: ConstructorParameters<typeof hap.DoorbellController>[0]) {
+            super(options)
+            if ('cameraCapabilities' in options && options.cameraCapabilities)
+              capturedDelegate = options.cameraCapabilities.streaming.delegate
+          }
+        },
+      },
+      updatePlatformAccessories: vi.fn(),
+    } as unknown as API
+
+    const log = makeLog()
+    const urls = {
+      get: vi.fn(async () => 'rtsps://10.0.0.1:7441/doorbell'),
+      evict: vi.fn(),
+    }
+    let resolveProbe!: (codec: 'hevc') => void
+    let rejectProbe!: (err: Error) => void
+    const probeVideoCodec = vi.fn()
+      .mockResolvedValueOnce('hevc' as const)
+      .mockImplementationOnce(() => new Promise<'hevc'>((resolve) => {
+        resolveProbe = resolve
+      }))
+      .mockImplementationOnce(() => new Promise<'hevc'>((_resolve, reject) => {
+        rejectProbe = reject
+      }))
+
+    const host = new ModernCameraHost({
+      api,
+      log,
+      client: {
+        getSnapshot: vi.fn(async () => JPEG),
+      },
+      urls,
+      caps: CAPS_VAAPI,
+      probeVideoCodec,
+      spawn: () => {
+        const child = makeFakeChild()
+        children.push(child)
+        return child as unknown as ChildProcess
+      },
+    })
+
+    const doorbellAcc = new RealHapAccessory('ChimeBell', hap.uuid.generate('doorbell-no-motion'))
+    doorbellAcc.addService(hap.Service.Doorbell, 'ChimeBell Doorbell', 'ring')
+    host.attachCamera({
+      accessory: doorbellAcc as unknown as PlatformAccessory,
+      deviceId: 'db-nm',
+      label: 'ChimeBell',
+      isDoorbell: true,
+      settings: () => ({ quality: 'auto', audio: false, recording: 'on-demand' }),
+    })
+
+    // 3. Unknown tier id (99) falls back to tiers[0]; unexpected clean exit (code 0) uses fallback message.
+    const unknownTierStream = makeTierStream({
+      id: 99,
+      sensorUUID: hap.uuid.generate('db-nm:main').toLowerCase(),
+    })
+    await capturedDelegate.tierDemandStarted(unknownTierStream, new AbortController().signal)
+    children[0]!.emit('close', 0)
+    expect(unknownTierStream.failures[0]).toContain('ended unexpectedly')
+
+    // 4. stream.defer cleanup when child.kill returns false (proc.stop() === false).
+    const stubbornStream = makeTierStream({
+      id: 1,
+      sensorUUID: hap.uuid.generate('db-nm:main').toLowerCase(),
+    })
+    await capturedDelegate.tierDemandStarted(stubbornStream, new AbortController().signal)
+    children[1]!.kill = vi.fn(() => false)
+    for (const cleanup of stubbornStream.cleanups)
+      cleanup()
+    expect(children[1]!.kill).toHaveBeenCalledWith('SIGKILL')
+    // Restore kill so dispose succeeds cleanly.
+    children[1]!.kill = vi.fn(() => {
+      children[1]!.emit('close', 0)
+      return true
+    })
+
+    // Dispose doorbell, then invoke onCameraProblem callback to exercise the fallback UUID label.
+    host.dispose(doorbellAcc.UUID)
+    problemCallback({
+      accessoryUUID: doorbellAcc.UUID,
+      kind: 'upload-failed',
+      level: 'warning',
+      sentence: 'Late problem after dispose.',
+    })
+    expect(log.warn.mock.calls.flat().join(' ')).toContain(`[${doorbellAcc.UUID}]`)
+
+    // 5. stopAll() while codec probes are in flight: neither resolved nor rejected probe caches or evicts.
+    const accResolve = new RealHapAccessory('ProbeRes', hap.uuid.generate('probe-res'))
+    accResolve.addService(hap.Service.MotionSensor, 'ProbeRes Motion', 'motion')
+    host.attachCamera({
+      accessory: accResolve as unknown as PlatformAccessory,
+      deviceId: 'pr1',
+      label: 'ProbeRes',
+      isDoorbell: false,
+      settings: () => ({ quality: 'auto', audio: false, recording: 'on-demand' }),
+    })
+    const p1 = capturedDelegate.tierDemandStarted(makeTierStream({
+      sensorUUID: hap.uuid.generate('pr1:main').toLowerCase(),
+    }), new AbortController().signal)
+
+    const accReject = new RealHapAccessory('ProbeRej', hap.uuid.generate('probe-rej'))
+    accReject.addService(hap.Service.MotionSensor, 'ProbeRej Motion', 'motion')
+    host.attachCamera({
+      accessory: accReject as unknown as PlatformAccessory,
+      deviceId: 'pr2',
+      label: 'ProbeRej',
+      isDoorbell: false,
+      settings: () => ({ quality: 'auto', audio: false, recording: 'on-demand' }),
+    })
+    const p2 = capturedDelegate.tierDemandStarted(makeTierStream({
+      sensorUUID: hap.uuid.generate('pr2:main').toLowerCase(),
+    }), new AbortController().signal)
+
+    await vi.waitFor(() => expect(probeVideoCodec).toHaveBeenCalledTimes(3))
+    urls.evict.mockClear()
+    host.stopAll()
+    resolveProbe('hevc')
+    rejectProbe(new Error('aborted during shutdown'))
+    await Promise.allSettled([p1, p2])
+    expect(urls.evict).not.toHaveBeenCalledWith('pr2')
+  })
 })

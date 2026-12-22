@@ -712,5 +712,24 @@ describe('modernTalkbackSink', () => {
     await vi.waitFor(() => expect(childRef).toBeDefined())
     expect(childRef.stdin.written).toHaveLength(2)
     drainingExitSink[Symbol.dispose]()
+
+    // Omitting `codec` defaults to opus in both buildTalkbackArgs and ModernTalkbackSink.
+    const defaultCodecArgs = buildTalkbackArgs({
+      destination: 'rtp://10.0.0.1:7004',
+      sampleRate: 24000,
+    })
+    expect(defaultCodecArgs).toContain('libopus')
+
+    const noCodecHarness = makeHarness({
+      createTalkbackSession: async () => ({
+        url: 'rtp://10.0.0.1:7004',
+        samplingRate: 24000,
+        bitsPerSample: 16,
+      } as unknown as TalkbackSession),
+    })
+    noCodecHarness.sink.write(makeRtpOpus({ seq: 1, timestamp: 0 }))
+    await vi.waitFor(() => expect(noCodecHarness.children).toHaveLength(1))
+    expect(noCodecHarness.children[0]!.args).toContain('libopus')
+    noCodecHarness.sink[Symbol.dispose]()
   })
 })

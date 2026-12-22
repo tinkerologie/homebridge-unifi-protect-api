@@ -238,4 +238,16 @@ describe('a failed write', () => {
 
     expect(characteristic.statusCode).toBe(0)
   })
+
+  it('disposes cleanly even when sync was never called', () => {
+    const light = new LightAccessory({
+      api,
+      log: log as never,
+      accessory: new FakeAccessory() as never,
+      writer: {
+        patchLight: vi.fn(async () => ({})),
+      },
+    })
+    expect(() => light.dispose()).not.toThrow()
+  })
 })

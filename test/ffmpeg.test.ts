@@ -978,4 +978,37 @@ describe('runFfmpeg', () => {
     const output = await runFfmpeg(process.execPath, ['-e', 'process.stdout.write("ffmpeg-ok")'])
     expect(output).toBe('ffmpeg-ok')
   })
+
+  it('covers default probe runner, default candidates, configured-path failure message, and default spawn', async () => {
+    const log = {
+      info: vi.fn(),
+      warn: vi.fn(),
+      debug: vi.fn(),
+    }
+
+    // Default `run` (`runFfmpeg`) + `configuredPath` failure message.
+    await expect(probeFfmpeg({
+      log,
+      configuredPath: '/nonexistent/homebridge-protect-ffmpeg-test',
+    })).rejects.toThrow(/Configured ffmpeg path "\/nonexistent\/homebridge-protect-ffmpeg-test" is not usable/)
+
+    // Default `FFMPEG_CANDIDATES` when neither `configuredPath` nor `candidates` is provided.
+    await expect(probeFfmpeg({
+      log,
+      run: async () => {
+        throw new Error('ENOENT')
+      },
+    })).rejects.toThrow(/Found no usable ffmpeg/)
+
+    // Default `nodeSpawn` in FfmpegProcess.
+    const exited = new Promise<string | undefined>((resolve) => {
+      new FfmpegProcess({
+        path: process.execPath,
+        args: ['-e', 'process.exit(0)'],
+        log,
+        onExit: resolve,
+      }).start()
+    })
+    await expect(exited).resolves.toBeUndefined()
+  })
 })

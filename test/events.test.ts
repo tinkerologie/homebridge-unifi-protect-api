@@ -635,6 +635,18 @@ describe('protectEvents', () => {
 
     expect(factory).toHaveBeenCalledTimes(1)
   })
+
+  it('logs stringified non-Error exceptions thrown by subscription listeners', () => {
+    const events = makeEvents()
+    events.on('deviceUpdate', () => {
+      // eslint-disable-next-line no-throw-literal
+      throw 'raw string failure'
+    })
+    events.start()
+    FakeSocket.instances[0]!.send(JSON.stringify({ type: 'update' }))
+    expect(log.warn.mock.calls.flat().join(' ')).toContain('raw string failure')
+    events.stop()
+  })
 })
 
 /**
